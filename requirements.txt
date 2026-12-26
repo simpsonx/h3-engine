@@ -1,0 +1,14 @@
+# Pure-Python runtime & test dependencies for MiniMax H3 Local Engine.
+# Install PyTorch (ROCm / CUDA), comfy-kitchen, sageattention, and DiffSynth-Studio
+# separately as documented in README.md.
+av>=14.0.0
+entropack>=0.1.0
+fastmcp>=3.0.0
+numpy>=1.26.0
+peft>=0.15.0
+Pillow>=10.0.0
+psutil>=6.0.0
+pytest>=8.0.0
+PyYAML>=6.0.1
+safetensors>=0.4.5
+transformers>=4.49.0

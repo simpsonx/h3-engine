@@ -1,0 +1,41 @@
+# External forks, reference repos, and upstream prompt assets
+/third_party/
+/skills/
+
+# Local model weights, prebuilt wheels, outputs, and scratch workspace
+/models/
+/wheels/
+/outputs/
+/temp/
+
+# Experiment logs, optimization ledgers, and internal agent/handoff markdowns
+/docs/
+/AGENTS.md
+/HANDOFF.md
+/PROJECT_STRUCTURE.md
+/audit_report.md
+/minimax_h3_engine_execution_runbook.md
+/.ignore
+
+# Python / pytest / OS caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Large media, weights, checkpoints, and ad-hoc logs
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.ckpt
+*.whl
+*.mp4
+*.wav
+*.log
+*.tmp
