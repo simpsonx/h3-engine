@@ -3,7 +3,7 @@
 > [!CAUTION]
 > **ENVIRONMENT WARNING — AI AGENT DEPLOYMENT ONLY**
 >
-> **本项目完全基于个人本地 PC 硬件与软件栈（Windows 11 + AMD Radeon RX 9070 XT 16 GB `gfx1201` / ROCm 7.16 / PyTorch `2.14.0+rocm10.1.0` / 32 GB RAM）进行极限标定与调优。任何其他显卡、驱动、操作系统或内存规格的部署均会导致显存悬崖、分配器分块与常驻预算等参数漂移，必须重新进行真机测试与调优。强烈不推荐任何非 AI Agent 手动安装、配置或排障。**
+> **本项目完全基于个人本地 PC 硬件与软件栈（Windows 10 + AMD Radeon RX 9070 XT 16 GB `gfx1201` / ROCm 7.16 / PyTorch `2.14.0+rocm10.1.0` / 32 GB RAM）进行极限标定与调优。任何其他显卡、驱动、操作系统或内存规格的部署均会导致显存悬崖、分配器分块与常驻预算等参数漂移，必须重新进行真机测试与调优。强烈不推荐任何非 AI Agent 手动安装、配置或排障。**
 
 ---
 
