@@ -28,25 +28,55 @@ Pure-PyTorch, zero-external-dependency block offloader designed for MiniMax H3
 
 from __future__ import annotations
 
-import contextlib
-import copy
 import gc
-import importlib
 import json
 import logging
-import operator
-import shutil
 import struct
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
 
 import psutil
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from src.compile_backend import (
+    VALID_COMPILE_MODES,
+    _COMPILE_CACHE,
+    _ensure_varlen_sageattn_op,
+    _triton_inductor_available as _cb_triton_inductor_available,
+    block_compile_backend as _cb_block_compile_backend,
+    compiled_varlen_sageattn_scope,
+    h3_fx_memory_opt_backend,
+    resolve_compile_backend as _cb_resolve_compile_backend,
+)
+
+# Backward-compatible re-export; monkeypatching ``async_offload._triton_inductor_available``
+# is honored by ``resolve_compile_backend`` and ``enable_block_compile``.
+_triton_inductor_available = _cb_triton_inductor_available
+
+
+def _active_triton_checker():
+    return (
+        _triton_inductor_available
+        if _triton_inductor_available is not _cb_triton_inductor_available
+        else None
+    )
+
+
+def resolve_compile_backend(
+    compile_mode: str = "auto",
+    *,
+    compile_counter: list[int] | None = None,
+) -> tuple[str, Any]:
+    """Resolve ``compile_mode`` while honoring monkeypatches on either module."""
+    return _cb_resolve_compile_backend(
+        compile_mode,
+        compile_counter=compile_counter,
+        triton_checker=_active_triton_checker(),
+    )
 from src.h3_grid import video_latent_steps
 from src.w4a8_quant import W4A8Int8Linear, assert_native_hip_w4a8, inspect_w4a8_checkpoint
 
@@ -62,12 +92,6 @@ MIN_FREE_HOST_RAM_DURING_PIN_GB = 4.0
 # > 8 GiB (e.g. 243f = 9.37 GiB) would round up to a 16 GiB bucket and fail (~8s wasted),
 # so allocate per-block (~208 MiB) pinned buffers directly above 8 GiB.
 MAX_SINGLE_PINNED_SLAB_BYTES = 8 * (1024 ** 3)
-
-VALID_COMPILE_MODES = ("auto", "h3_fx_opt", "aot_eager", "cudagraphs", "eager", "inductor")
-# Process-level compile backend + counter cache keyed by (block_cls, backend_name, fullgraph).
-# Reusing the exact same backend callable lets TorchDynamo hit its compiled code-object
-# cache across consecutive jobs (0 recompiles on warm runs) with 0 bytes of GPU tensor retention.
-_COMPILE_CACHE: dict[tuple[Any, ...], tuple[Any, list[int]]] = {}
 
 
 def compute_effective_resident_gb(
@@ -104,231 +128,6 @@ def compute_effective_resident_gb(
         token_cap = base_cap - frac * max(0.0, base_cap - 0.5)
     return round(min(base_cap, token_cap), 3)
 
-
-def _ensure_varlen_sageattn_op() -> Any:
-    """Register opaque ``h3_engine::varlen_sageattn`` custom op for 0-graph-break Dynamo tracing."""
-    if not hasattr(torch.ops, "h3_engine") or not hasattr(torch.ops.h3_engine, "varlen_sageattn"):
-
-        @torch.library.custom_op("h3_engine::varlen_sageattn", mutates_args=())
-        def _varlen_sageattn_op(
-            q: torch.Tensor,
-            k: torch.Tensor,
-            v: torch.Tensor,
-            cu_seqlens: torch.Tensor,
-            softmax_scale: float,
-        ) -> torch.Tensor:
-            import sageattention as sa
-
-            # Single-sequence fast path: avoids cu_seqlens.tolist() GPU->CPU sync
-            # and passes NHD directly so SageAttention-RDNA4 SK1/i8pv writes contiguous
-            # (1, N, H, D) output without an extra transpose().contiguous() copy.
-            if cu_seqlens.numel() == 2:
-                if q.shape[0] == 0:
-                    return q.new_empty(q.shape)
-                out = sa.sageattn(
-                    q.unsqueeze(0),
-                    k.unsqueeze(0),
-                    v.unsqueeze(0),
-                    tensor_layout="NHD",
-                    is_causal=False,
-                    sm_scale=softmax_scale,
-                ).squeeze(0)
-                return out if out.is_contiguous() else out.contiguous()
-
-            bounds = cu_seqlens.tolist()
-            outs: list[torch.Tensor] = []
-            for s, e in zip(bounds[:-1], bounds[1:]):
-                if e <= s:
-                    continue
-                o = sa.sageattn(
-                    q[s:e].unsqueeze(0),
-                    k[s:e].unsqueeze(0),
-                    v[s:e].unsqueeze(0),
-                    tensor_layout="NHD",
-                    is_causal=False,
-                    sm_scale=softmax_scale,
-                ).squeeze(0)
-                outs.append(o if o.is_contiguous() else o.contiguous())
-            if not outs:
-                return q.new_empty(q.shape)
-            return outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
-
-        @_varlen_sageattn_op.register_fake
-        def _varlen_sageattn_fake(
-            q: torch.Tensor,
-            k: torch.Tensor,
-            v: torch.Tensor,
-            cu_seqlens: torch.Tensor,
-            softmax_scale: float,
-        ) -> torch.Tensor:
-            return q.new_empty(q.shape, dtype=q.dtype)
-
-    return torch.ops.h3_engine.varlen_sageattn
-
-
-@contextlib.contextmanager
-def compiled_varlen_sageattn_scope() -> Iterator[None]:
-    """Route DiffSynth's ``_sdpa_varlen_attention`` to ``h3_engine::varlen_sageattn`` cleanly."""
-    op = _ensure_varlen_sageattn_op()
-    ds_dit_mod = importlib.import_module("diffsynth.models.minimax_h3_dit")
-    ds_dit_comfy_mod = importlib.import_module("diffsynth.models.minimax_h3_dit_comfy")
-
-    orig_dit = getattr(ds_dit_mod, "_sdpa_varlen_attention", None)
-    orig_comfy = getattr(ds_dit_comfy_mod, "_sdpa_varlen_attention", None)
-
-    def _patched_varlen(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        cu_seqlens: torch.Tensor,
-        softmax_scale: float | None = None,
-    ) -> torch.Tensor:
-        sc = float(softmax_scale) if softmax_scale is not None else float(q.shape[-1] ** -0.5)
-        return op(q, k, v, cu_seqlens, sc)
-
-    if orig_dit is not None:
-        ds_dit_mod._sdpa_varlen_attention = _patched_varlen
-    if orig_comfy is not None:
-        ds_dit_comfy_mod._sdpa_varlen_attention = _patched_varlen
-    try:
-        yield
-    finally:
-        if orig_dit is not None:
-            ds_dit_mod._sdpa_varlen_attention = orig_dit
-        if orig_comfy is not None:
-            ds_dit_comfy_mod._sdpa_varlen_attention = orig_comfy
-
-
-def _triton_inductor_available() -> tuple[bool, str]:
-    """Check whether Triton + C++ compiler required by ``inductor`` are available."""
-    try:
-        import triton  # noqa: F401
-    except ImportError:
-        return False, "triton package is not installed in this Windows ROCm environment"
-    if not any(shutil.which(c) for c in ("cl", "clang-cl", "clang++", "g++")):
-        return False, "no supported C++ compiler (cl/clang++/g++) found on PATH"
-    return True, "ok"
-
-
-def h3_fx_memory_opt_backend(
-    gm: torch.fx.GraphModule,
-    example_inputs: list[Any],
-    *,
-    compile_counter: list[int] | None = None,
-) -> Callable[..., Any]:
-    """Zero-Triton TorchDynamo FX memory-optimization backend for MiniMax H3 DiT blocks.
-
-    Applies provably semantics-preserving in-place rewrites on single-consumer freshly
-    allocated buffers (eliminating ~1.5+ GiB of peak intermediate activations at 243f)
-    and relies on ``GraphModule.recompile()`` immediate ``del`` codegen for prompt
-    dead-tensor release.
-    """
-    if compile_counter is not None:
-        compile_counter[0] += 1
-
-    graph = gm.graph
-    for node in list(graph.nodes):
-        # 1. SwiGLU: F.silu(gate) * up -> F.silu(gate).mul_(up) (saves ~850 MiB at 243f)
-        if node.op == "call_function" and node.target is F.silu:
-            users = list(node.users.keys())
-            if len(users) == 1:
-                u = users[0]
-                if (
-                    u.op == "call_function"
-                    and u.target is operator.mul
-                    and len(u.args) == 2
-                    and u.args[0] is node
-                ):
-                    with graph.inserting_before(u):
-                        ip = graph.call_method("mul_", (node, u.args[1]))
-                        if "example_value" in u.meta:
-                            ip.meta["example_value"] = u.meta["example_value"]
-                    u.replace_all_uses_with(ip)
-                    graph.erase_node(u)
-
-        # 2. AdaLN elementwise chain on freshly allocated owned buffers
-        if (
-            node.op == "call_function"
-            and node.target in (operator.add, operator.mul)
-            and len(node.args) == 2
-        ):
-            lhs, rhs = node.args
-            if isinstance(lhs, torch.fx.Node) and len(lhs.users) == 1:
-                if lhs.op in ("call_function", "call_method") and lhs.target in (
-                    F.rms_norm,
-                    torch.rms_norm,
-                    "index_select",
-                    operator.add,
-                    operator.mul,
-                    "add_",
-                    "mul_",
-                ):
-                    lv = lhs.meta.get("example_value")
-                    ov = node.meta.get("example_value")
-                    if (
-                        isinstance(lv, torch.Tensor)
-                        and isinstance(ov, torch.Tensor)
-                        and lv.shape == ov.shape
-                        and lv.dtype == ov.dtype
-                    ):
-                        meth = "add_" if node.target is operator.add else "mul_"
-                        with graph.inserting_before(node):
-                            ip = graph.call_method(meth, (lhs, rhs))
-                            ip.meta["example_value"] = ov
-                        node.replace_all_uses_with(ip)
-                        graph.erase_node(node)
-
-    graph.lint()
-    gm.recompile()
-    return gm.forward
-
-
-def resolve_compile_backend(
-    compile_mode: str = "auto",
-    *,
-    compile_counter: list[int] | None = None,
-) -> tuple[str, Any]:
-    """Resolve ``compile_mode`` to ``(backend_name, torch.compile backend arg)``.
-
-    Never silently degrades an explicit ``"inductor"`` request if Triton is unavailable.
-    """
-    mode = str(compile_mode or "auto").strip().lower()
-    if mode not in VALID_COMPILE_MODES:
-        raise ValueError(
-            f"Unsupported compile_mode {compile_mode!r}; expected one of {VALID_COMPILE_MODES}."
-        )
-
-    if mode == "auto":
-        ind_ok, _ = _triton_inductor_available()
-        mode = "inductor" if ind_ok else "h3_fx_opt"
-
-    if mode == "inductor":
-        ind_ok, reason = _triton_inductor_available()
-        if not ind_ok:
-            raise RuntimeError(
-                f"Explicit compile_mode='inductor' unavailable: {reason}. "
-                "Use compile_mode='auto' or 'h3_fx_opt' on Windows ROCm without Triton."
-            )
-        return "inductor", "inductor"
-
-    if mode == "h3_fx_opt":
-        def _backend(gm: torch.fx.GraphModule, example_inputs: list[Any]):
-            return h3_fx_memory_opt_backend(gm, example_inputs, compile_counter=compile_counter)
-
-        return "h3_fx_opt", _backend
-
-    if mode in ("aot_eager", "cudagraphs", "eager"):
-        if compile_counter is None:
-            return mode, mode
-        orig_bk = torch._dynamo.lookup_backend(mode)
-
-        def _counting_bk(gm: torch.fx.GraphModule, example_inputs: list[Any]):
-            compile_counter[0] += 1
-            return orig_bk(gm, example_inputs)
-
-        return mode, _counting_bk
-
-    raise ValueError(f"Unhandled compile_mode: {mode!r}")
 
 _SAFETENSORS_DTYPE_MAP: dict[str, torch.dtype] = {
     "BOOL": torch.bool,
@@ -682,7 +481,6 @@ class PinnedAsyncBlockOffloader:
 
         # Optional Stage 3 shared zero-graph-break torch.compile state
         self._compile_enabled: bool = False
-        self._compile_template: nn.Module | None = None
         self._compile_orig_forwards: list[tuple[nn.Module, Any]] = []
         self._compile_counter: list[int] = [0]
         self._compile_stats: dict[str, Any] = {}
@@ -1506,16 +1304,12 @@ class PinnedAsyncBlockOffloader:
             raise ValueError("Cannot compile empty dit.blocks")
 
         t0 = time.perf_counter()
-        backend_name, _ = resolve_compile_backend(compile_mode)
-        cache_key = (type(blocks[0]), backend_name, bool(fullgraph))
-        if cache_key in _COMPILE_CACHE:
-            backend_fn, compile_counter = _COMPILE_CACHE[cache_key]
-        else:
-            compile_counter = [0]
-            backend_name, backend_fn = resolve_compile_backend(
-                compile_mode, compile_counter=compile_counter
-            )
-            _COMPILE_CACHE[cache_key] = (backend_fn, compile_counter)
+        backend_name, backend_fn, compile_counter = _cb_block_compile_backend(
+            type(blocks[0]),
+            compile_mode,
+            bool(fullgraph),
+            triton_checker=_active_triton_checker(),
+        )
         compile_count_before = compile_counter[0]
 
         self._compile_counter = compile_counter
@@ -1927,7 +1721,6 @@ class PinnedAsyncBlockOffloader:
             except Exception:
                 pass
         self._compile_orig_forwards.clear()
-        self._compile_template = None
         self._compile_enabled = False
 
         for inline_mods in self._lora_inline_block_mods.values():

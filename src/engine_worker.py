@@ -1,28 +1,8 @@
-"""Strict 4-phase mutually-exclusive MiniMax H3 inference engine & job state machine.
+"""Five-phase H3 batch worker and CLI.
 
-CRITICAL: Imports ``src.env_guard`` BEFORE ``torch`` so Windows ROCm / MIOpen /
-allocator guardrails and the ``_rotate_weight`` CPU/BF16 patch take effect.
-
-Mutually-exclusive state machine (NO cross-phase heavy models coexist in CPU RAM):
-- Phase 0 (``sdpa``, VideoVAE ONLY; skipped when no condition images are provided):
-  Encode optional ``first_frame``/``last_frame`` and ``ref_image`` into CPU BF16
-  anchor tensors, then call ``release_stage()``.
-- Phase 1 (``sdpa``, disk-streamed Qwen3-VL-32B TextEncoder ONLY):
-  Encode prompt (+ optional keyframes/ref_blocks) to CPU tensors, strip PIL images
-  from ``cond_bundle``, then call ``release_stage(..., min_free_ram_gb=18.0)``.
-- Phase 2 (``sage_attention``, DiT + Turbo LoRA + optional DopeRef ONLY):
-  Sample ALL segments inside Phase 2, persisting each segment's AV latents to disk
-  immediately via ``save_segment_latents`` (never retaining a list of segments in RAM),
-  then call ``release_stage(..., min_free_ram_gb=10.0)``.
-- Phase 3A (``sdpa``, FP16 VideoVAE ONLY):
-  Reload each segment's video latent from disk, decode tiled FP16 frames, trim overlap
-  on ``seg_idx > 0``, stream directly to ``temp_video.mp4`` via ``_PyAVVideoOnlyWriter``,
-  then call ``release_stage(..., min_free_ram_gb=10.0)``.
-- Phase 3B (FP32 AudioVAE ONLY):
-  Packet-copy ``temp_video.mp4`` into final ``output.mp4`` via PyAV
-  ``add_stream_from_template`` (zero video re-encoding), decode each segment's audio
-  latent via ``decode_audio_with_halo`` (256+32), trim overlap on ``seg_idx > 0``,
-  encode stereo 32 kHz AAC, remove ``temp_video.mp4``, and call ``release_stage()``.
+The scheduler groups jobs by phase and model. This worker owns the sequence
+of condition encoding, text encoding, DiT sampling, video decode and audio mux.
+Heavy models are released between phases by stage_resources.release_stage.
 """
 
 from __future__ import annotations
@@ -45,16 +25,13 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 import numpy as np
-import psutil
 import torch
 from PIL import Image
-from safetensors import safe_open
 
 GUARD_INFO = env_guard.apply_torch_guards()
 
 from src.async_offload import (  # noqa: E402
     PinnedAsyncBlockOffloader,
-    compiled_varlen_sageattn_scope,
     compute_effective_resident_gb,
 )
 from src.batch_scheduler import (  # noqa: E402
@@ -64,7 +41,11 @@ from src.batch_scheduler import (  # noqa: E402
     PhaseName,
     StageState,
     build_job_result_payload,
-    select_phase3a_video_vae,
+    select_phase3a_video_vae as _select_phase3a_video_vae,
+)
+from src.compile_backend import (  # noqa: E402
+    compiled_varlen_sageattn_scope,
+    static_shape_compile_scope as _static_shape_compile_scope,
 )
 from src.dope_ref_adapter import DopeRefAdapter  # noqa: E402
 from src.h3_continuation import (  # noqa: E402
@@ -80,6 +61,20 @@ from src.h3_media import (  # noqa: E402
     PyAVVideoOnlyWriter as _PyAVVideoOnlyWriter,
     mux_audio_onto_video_mp4 as _mux_audio_onto_video_mp4,
 )
+from src.model_loading import (  # noqa: E402
+    load_comfy_vae as _load_comfy_vae,
+    load_w4a8_dit as _load_w4a8_dit,
+    vram_config as _vram_cfg,
+)
+from src.stage_resources import (  # noqa: E402
+    InsufficientRAMError,
+    _PIPELINE_MODEL_ATTRS,
+    _sever_module_graph,
+    count_dit_layer_states as _count_dit_layer_states,
+    memory_snapshot as _memory_snapshot,
+    release_stage,
+    sample_driver_used_gb as _sample_driver_used_gb,
+)
 from src.turbo_lora import (  # noqa: E402
     attach_lora_hooks,
     convert_minimax_h3_turbo_lora,
@@ -87,26 +82,12 @@ from src.turbo_lora import (  # noqa: E402
 )
 from src.validator import ENGINE_ROOT, validate_request  # noqa: E402
 from src.w4a8_quant import (  # noqa: E402
-    W4A8_QUANT_METHOD,
-    assert_native_hip_w4a8,
     collect_w4a8_stats,
     get_w4a8_op_call_count,
     inspect_w4a8_checkpoint,
-    register_w4a8_quant_backend,
 )
 
 logger = logging.getLogger("h3_engine.worker")
-
-_PIPELINE_MODEL_ATTRS = (
-    "text_encoder",
-    "dit",
-    "video_vae",
-    "audio_vae",
-    "controlnet",
-    "pi_h3_dwd",
-    "processor",
-    "tokenizer",
-)
 
 _PHASE2_ALLOWED_UNITS = frozenset(
     {
@@ -116,10 +97,6 @@ _PHASE2_ALLOWED_UNITS = frozenset(
         "MiniMaxH3Unit_PackedSequenceBuilder",
     }
 )
-
-
-class InsufficientRAMError(MemoryError):
-    """Raised when available system RAM after ``release_stage`` is below threshold."""
 
 
 # ---------------------------------------------------------------------------
@@ -155,435 +132,6 @@ class JobStore:
         if not target.is_file():
             return None
         return json.loads(target.read_text(encoding="utf-8"))
-
-
-# ---------------------------------------------------------------------------
-# Telemetry & unified stage teardown (release_stage)
-# ---------------------------------------------------------------------------
-
-
-def _memory_snapshot() -> dict[str, float]:
-    vm = psutil.virtual_memory()
-    try:
-        rss_gb = psutil.Process(os.getpid()).memory_info().rss / (1024 ** 3)
-    except Exception:
-        rss_gb = 0.0
-
-    vram_alloc_gb = 0.0
-    vram_peak_gb = 0.0
-    vram_reserved_gb = 0.0
-    vram_reserved_peak_gb = 0.0
-    vram_driver_used_gb = 0.0
-    vram_driver_free_gb = 0.0
-    vram_total_gb = 0.0
-    if torch.cuda.is_available():
-        vram_alloc_gb = torch.cuda.memory_allocated() / (1024 ** 3)
-        vram_peak_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
-        vram_reserved_gb = torch.cuda.memory_reserved() / (1024 ** 3)
-        vram_reserved_peak_gb = torch.cuda.max_memory_reserved() / (1024 ** 3)
-        try:
-            free_b, total_b = torch.cuda.mem_get_info(0)
-            vram_total_gb = total_b / (1024 ** 3)
-            vram_driver_free_gb = free_b / (1024 ** 3)
-            vram_driver_used_gb = (total_b - free_b) / (1024 ** 3)
-        except Exception:
-            pass
-
-    return {
-        "ram_used_gb": round(vm.used / (1024 ** 3), 3),
-        "ram_available_gb": round(vm.available / (1024 ** 3), 3),
-        "process_rss_gb": round(rss_gb, 3),
-        "vram_allocated_gb": round(vram_alloc_gb, 3),
-        "vram_peak_gb": round(vram_peak_gb, 3),
-        "vram_reserved_gb": round(vram_reserved_gb, 3),
-        "vram_reserved_peak_gb": round(vram_reserved_peak_gb, 3),
-        "vram_driver_used_gb": round(vram_driver_used_gb, 3),
-        "vram_driver_free_gb": round(vram_driver_free_gb, 3),
-        "vram_total_gb": round(vram_total_gb, 3),
-    }
-
-
-def _sever_module_graph(module: torch.nn.Module, closed_disk_maps: set[int]) -> int:
-    """Close DiskMaps, clear LoRA lists, and wipe hooks/params/buffers/children.
-
-    Always inspects ``submod.__dict__`` directly so ``AutoWrappedModule.__getattr__``
-    is never triggered after clearing ``_modules``.
-    """
-    all_mods = list(module.modules())
-
-    # Pass 1: close unique disk_map handles and clear hotload LoRA weight lists
-    for submod in all_mods:
-        d = getattr(submod, "__dict__", None)
-        if not isinstance(d, dict):
-            continue
-        dm = d.get("disk_map")
-        if dm is not None and id(dm) not in closed_disk_maps:
-            closed_disk_maps.add(id(dm))
-            close_fn = getattr(dm, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception as exc:
-                    logger.debug("disk_map.close() raised %s", exc)
-        for lora_attr in ("lora_A_weights", "lora_B_weights"):
-            lw = d.get(lora_attr)
-            if isinstance(lw, list):
-                lw.clear()
-
-    # Pass 2: bottom-up clear hooks, tensors, child modules, and disk_map ref
-    for submod in reversed(all_mods):
-        d = getattr(submod, "__dict__", None)
-        if not isinstance(d, dict):
-            continue
-        for hook_attr in (
-            "_forward_hooks",
-            "_forward_pre_hooks",
-            "_backward_hooks",
-            "_backward_pre_hooks",
-            "_forward_hooks_with_kwargs",
-            "_forward_pre_hooks_with_kwargs",
-            "_forward_hooks_always_called",
-        ):
-            hc = d.get(hook_attr)
-            if isinstance(hc, dict):
-                hc.clear()
-        for store_attr in ("_parameters", "_buffers", "_modules"):
-            sc = d.get(store_attr)
-            if isinstance(sc, dict):
-                sc.clear()
-        if "disk_map" in d:
-            d["disk_map"] = None
-        if "module" in d:
-            d["module"] = None
-        if "weight" in d:
-            d["weight"] = None
-        if "bias" in d:
-            d["bias"] = None
-
-    return len(all_mods)
-
-
-def release_stage(
-    handles: list[Any] | None,
-    objs: list[Any] | None,
-    min_free_ram_gb: float | None = None,
-    *,
-    stage_name: str = "",
-) -> dict[str, Any]:
-    """Unified stage teardown with strict ordering and ``psutil`` RAM guardrails.
-
-    Exact sequence:
-    1. Call ``handle.remove()`` on every hook handle and clear ``handles``.
-    2. Sever adapter/pipeline/module attribute references (closing DiskMaps safely
-       via ``__dict__`` without triggering ``AutoWrappedModule.__getattr__``).
-    3. ``del`` local references.
-    4. ``gc.collect()`` twice.
-    5. ``torch.cuda.synchronize()`` + ``torch.cuda.empty_cache()`` (+ ``ipc_collect``).
-    6. Verify ``psutil.virtual_memory().available`` against ``min_free_ram_gb``;
-       raise ``InsufficientRAMError`` with rich diagnostics if below threshold.
-    """
-    removed_handles = 0
-    severed_modules = 0
-    closed_disk_maps: set[int] = set()
-
-    # Step 1: remove hook handles
-    if handles is not None:
-        for h in list(handles):
-            if h is not None and hasattr(h, "remove"):
-                try:
-                    h.remove()
-                    removed_handles += 1
-                except Exception as exc:
-                    logger.debug("handle.remove() raised %s", exc)
-        if isinstance(handles, list):
-            handles.clear()
-
-    # Step 2: sever adapter / offloader / pipeline / nn.Module / container references.
-    # Process detachable objects (PinnedAsyncBlockOffloader, DopeRefAdapter) FIRST so
-    # async H2D streams are synchronized and pinned buffers detached before severing pipelines.
-    if objs is not None:
-        ordered_objs = [o for o in objs if o is not None and callable(getattr(o, "detach", None))] + [
-            o for o in objs if o is not None and not callable(getattr(o, "detach", None))
-        ]
-        for obj in ordered_objs:
-            # Adapter / Offloader (e.g. PinnedAsyncBlockOffloader, DopeRefAdapter)
-            detach_fn = getattr(obj, "detach", None)
-            if callable(detach_fn):
-                try:
-                    n = detach_fn()
-                    if isinstance(n, int):
-                        removed_handles += n
-                except Exception as exc:
-                    logger.debug("adapter.detach() raised %s", exc)
-                obj_dict = getattr(obj, "__dict__", {})
-                for attr in ("deltas", "_attached_stats", "_handles"):
-                    val = obj_dict.get(attr)
-                    if isinstance(val, (dict, list, set)):
-                        val.clear()
-                if "deltas" in obj_dict and not isinstance(obj_dict["deltas"], (dict, list, set)):
-                    obj_dict["deltas"] = {}
-                continue
-
-            # Pipeline-like (handles both plain wrappers and nn.Module pipelines)
-            if any(hasattr(obj, attr) for attr in _PIPELINE_MODEL_ATTRS):
-                obj_dict = getattr(obj, "__dict__", {})
-                obj_mods = getattr(obj, "_modules", None)
-                for attr in _PIPELINE_MODEL_ATTRS:
-                    child = obj_dict.get(attr) if isinstance(obj_dict, dict) else None
-                    if child is None and isinstance(obj_mods, dict):
-                        child = obj_mods.get(attr)
-                    if child is None and not isinstance(obj, torch.nn.Module):
-                        child = getattr(obj, attr, None)
-                    if isinstance(child, torch.nn.Module):
-                        severed_modules += _sever_module_graph(child, closed_disk_maps)
-                    if isinstance(obj_dict, dict) and attr in obj_dict:
-                        obj_dict[attr] = None
-                    elif hasattr(obj, attr) and not isinstance(obj, torch.nn.Module):
-                        try:
-                            setattr(obj, attr, None)
-                        except Exception:
-                            pass
-                    if isinstance(obj_mods, dict) and attr in obj_mods:
-                        obj_mods[attr] = None
-                if isinstance(obj, torch.nn.Module):
-                    severed_modules += _sever_module_graph(obj, closed_disk_maps)
-                continue
-
-            # Standalone nn.Module
-            if isinstance(obj, torch.nn.Module):
-                severed_modules += _sever_module_graph(obj, closed_disk_maps)
-                continue
-
-            # Plain containers
-            if isinstance(obj, (dict, list, set)):
-                obj.clear()
-
-        if isinstance(objs, list):
-            objs.clear()
-
-    # Step 3: gc.collect() * 2 (local refs already cleared above)
-    gc_collected_1 = gc.collect()
-    gc_collected_2 = gc.collect()
-
-    # Step 5: CUDA synchronize + flush pinned host cache + empty_cache (+ ipc_collect)
-    if torch.cuda.is_available():
-        try:
-            torch.cuda.synchronize()
-        except Exception:
-            pass
-        if hasattr(torch._C, "_host_emptyCache"):
-            try:
-                torch._C._host_emptyCache()
-            except Exception as exc:
-                logger.debug("_host_emptyCache() raised %s", exc)
-        torch.cuda.empty_cache()
-        if hasattr(torch.cuda, "ipc_collect"):
-            try:
-                torch.cuda.ipc_collect()
-            except Exception:
-                pass
-
-    # Step 6: psutil available RAM verification
-    vm = psutil.virtual_memory()
-    free_ram_gb = vm.available / (1024 ** 3)
-    total_ram_gb = vm.total / (1024 ** 3)
-    snap = _memory_snapshot()
-    diag: dict[str, Any] = {
-        "stage": stage_name or "unknown",
-        "handles_removed": removed_handles,
-        "modules_severed": severed_modules,
-        "disk_maps_closed": len(closed_disk_maps),
-        "gc_collected": [gc_collected_1, gc_collected_2],
-        "free_ram_gb": round(free_ram_gb, 3),
-        "total_ram_gb": round(total_ram_gb, 3),
-        "min_free_ram_gb": float(min_free_ram_gb) if min_free_ram_gb is not None else None,
-        **snap,
-    }
-    logger.info("release_stage[%s]: %s", diag["stage"], json.dumps(diag, ensure_ascii=False))
-
-    if min_free_ram_gb is not None and free_ram_gb < float(min_free_ram_gb):
-        raise InsufficientRAMError(
-            f"release_stage[{diag['stage']}] RAM check FAILED: "
-            f"available={free_ram_gb:.3f} GiB < required={float(min_free_ram_gb):.3f} GiB "
-            f"(used={snap['ram_used_gb']:.3f}/{total_ram_gb:.3f} GiB, "
-            f"rss={snap['process_rss_gb']:.3f} GiB, "
-            f"vram_alloc={snap['vram_allocated_gb']:.3f} GiB, "
-            f"vram_driver_used={snap['vram_driver_used_gb']:.3f} GiB, "
-            f"handles_removed={removed_handles}, modules_severed={severed_modules}, "
-            f"disk_maps_closed={len(closed_disk_maps)}). "
-            "Aborting before next heavy stage to avoid 0xC0000005 / allocator crash."
-        )
-
-    return diag
-
-
-# ---------------------------------------------------------------------------
-# Comfy-Org repacked VAE loader
-# ---------------------------------------------------------------------------
-
-
-def _load_comfy_vae(
-    vae_kind: str,
-    path: str | Path,
-    vram_config: dict[str, Any],
-    *,
-    vram_limit: float | None = None,
-    quantize_int8: bool = False,
-):
-    """Load Comfy-Org repacked MiniMax H3 Video/Audio VAE into DiffSynth's VRAM manager.
-
-    Comfy-Org safetensors append ``latents_mean`` / ``latents_std`` keys which alter
-    DiffSynth's ``model_hash`` auto-detection and are unexpected by ``load_state_dict``.
-    We apply DiffSynth's official state-dict converter, drop those two stats keys, and
-    call ``ModelPool.load_model_file`` directly without modifying ``third_party/``.
-    """
-    from diffsynth.models.model_loader import ModelPool, QuantizeConfig
-    from diffsynth.utils.state_dict_converters.minimax_h3_audio_vae import (
-        MiniMaxH3AudioVAEStateDictConverter,
-    )
-    from diffsynth.utils.state_dict_converters.minimax_h3_video_vae import (
-        MiniMaxH3VideoVAEStateDictConverter,
-    )
-
-    p = Path(path)
-    raw: dict[str, torch.Tensor] = {}
-    with safe_open(str(p), framework="pt", device="cpu") as f:
-        for k in f.keys():
-            raw[k] = f.get_tensor(k)
-
-    # Drop Comfy-Org metadata stat tensors not registered as parameters in DiffSynth
-    raw.pop("latents_mean", None)
-    raw.pop("latents_std", None)
-
-    quant_cfg = None
-    if vae_kind == "video":
-        converted = MiniMaxH3VideoVAEStateDictConverter(raw)
-        del raw
-        cfg = {
-            "model_name": "minimax_h3_video_vae",
-            "model_class": "diffsynth.models.minimax_h3_video_vae.MiniMaxH3VideoVAE",
-        }
-        if quantize_int8:
-            quant_cfg = QuantizeConfig(
-                method="comfy_kitchen_int8_w8a8",
-                load_prequantized=True,
-                exclude_modules=["decoder.x_embedder", "decoder.proj_out"],
-            )
-    elif vae_kind == "audio":
-        converted = MiniMaxH3AudioVAEStateDictConverter(raw)
-        del raw
-        # Comfy-Org repacked audio VAE fuses weight_norm (weight_g, weight_v) into .weight.
-        # Decompose any fused 3D conv weights back to exact (weight_g, weight_v) pairs expected
-        # by DiffSynth's WeightNormedConv1d / WeightNormedConvTranspose1d.
-        from diffsynth.models.minimax_h3_audio_vae import (
-            MiniMaxH3AudioVAE,
-            WeightNormedConv1d,
-            WeightNormedConvTranspose1d,
-        )
-
-        with torch.device("meta"):
-            _probe = MiniMaxH3AudioVAE()
-            wn_prefixes = {
-                name
-                for name, mod in _probe.named_modules()
-                if isinstance(mod, (WeightNormedConv1d, WeightNormedConvTranspose1d))
-            }
-            del _probe
-
-        rebuilt: dict[str, torch.Tensor] = {}
-        for k, v in converted.items():
-            if k.endswith(".weight"):
-                pfx = k[: -len(".weight")]
-                if pfx in wn_prefixes and f"{pfx}.weight_g" not in converted and v.ndim == 3:
-                    vf = v.float()
-                    norm = torch.norm(vf, dim=(1, 2), keepdim=True)
-                    rebuilt[f"{pfx}.weight_g"] = norm.to(v.dtype)
-                    rebuilt[f"{pfx}.weight_v"] = torch.where(norm > 0, vf, torch.ones_like(vf)).to(v.dtype)
-                    continue
-            rebuilt[k] = v
-        converted.clear()
-        del converted
-        converted = rebuilt
-
-        cfg = {
-            "model_name": "minimax_h3_audio_vae",
-            "model_class": "diffsynth.models.minimax_h3_audio_vae.MiniMaxH3AudioVAE",
-        }
-    else:
-        del raw
-        raise ValueError(f"Unknown vae_kind: {vae_kind!r}")
-
-    pool = ModelPool()
-    model = pool.load_model_file(
-        cfg,
-        str(p),
-        vram_config,
-        vram_limit=vram_limit,
-        state_dict=converted,
-        quantize=quant_cfg,
-    )
-    converted.clear()
-    del converted, pool
-    gc.collect()
-    return model
-
-
-def _load_w4a8_dit(
-    path: str | Path,
-    vram_config: dict[str, Any],
-    *,
-    vram_limit: float | None = None,
-):
-    """Load ``minimax_h3_fl2va_pruned_w4a8_mixed.safetensors`` with strict native HIP W4A8."""
-    assert_native_hip_w4a8()
-    register_w4a8_quant_backend()
-
-    from diffsynth.models.minimax_h3_dit_comfy import MiniMaxH3DiTComfyPruned
-    from diffsynth.models.model_loader import ModelPool, QuantizeConfig
-
-    p = Path(path)
-    meta = inspect_w4a8_checkpoint(p)
-    if not meta["is_w4a8"]:
-        raise ValueError(f"Checkpoint does not contain asym_w4a8_int8 metadata: {p}")
-
-    with torch.device("meta"):
-        probe = MiniMaxH3DiTComfyPruned()
-        exclude_modules = [
-            name
-            for name, mod in probe.named_modules()
-            if isinstance(mod, torch.nn.Linear) and name not in meta["layers"]
-        ]
-        del probe
-
-    cfg = {
-        "model_name": "minimax_h3_dit",
-        "model_class": "diffsynth.models.minimax_h3_dit_comfy.MiniMaxH3DiTComfyPruned",
-    }
-    qcfg = QuantizeConfig(
-        method=W4A8_QUANT_METHOD,
-        load_prequantized=True,
-        exclude_modules=exclude_modules,
-        backend_config_kwargs={
-            "group_size": meta["group_size"],
-            "convrot_groupsize": meta["convrot_groupsize"],
-        },
-    )
-    pool = ModelPool()
-    dit = pool.load_model_file(
-        cfg,
-        str(p),
-        vram_config,
-        vram_limit=vram_limit,
-        quantize=qcfg,
-    )
-    del pool
-    gc.collect()
-    return dit
-
-
-def _select_phase3a_video_vae(req: dict[str, Any]) -> tuple[str, bool, str]:
-    """Select Phase 3A Video VAE path and quantization mode (property-based, single source of truth)."""
-    return select_phase3a_video_vae(req)
 
 
 def _save_pt_atomic(obj: Any, path: Path) -> Path:
@@ -685,50 +233,6 @@ def compute_bucket_vram_limit_gb(bucket_jobs: Sequence[BatchJobItem]) -> float:
     return min(vals)
 
 
-def _count_dit_layer_states(dit_model: torch.nn.Module | None) -> dict[str, int]:
-    """Count DiffSynth ``AutoTorchModule`` pinned (state=2) vs streamed (state=1) layers."""
-    if dit_model is None:
-        return {"pinned_layers": 0, "streamed_layers": 0, "offloaded_layers": 0, "total_wrapped": 0}
-    try:
-        from diffsynth.core.vram.layers import AutoTorchModule
-    except ImportError:
-        return {"pinned_layers": 0, "streamed_layers": 0, "offloaded_layers": 0, "total_wrapped": 0}
-
-    pinned = 0
-    streamed = 0
-    offloaded = 0
-    for m in dit_model.modules():
-        if isinstance(m, AutoTorchModule):
-            st = getattr(m, "state", None)
-            if st == 2:
-                pinned += 1
-            elif st == 1:
-                streamed += 1
-            elif st == 0:
-                offloaded += 1
-    return {
-        "pinned_layers": pinned,
-        "streamed_layers": streamed,
-        "offloaded_layers": offloaded,
-        "total_wrapped": pinned + streamed + offloaded,
-    }
-
-
-def _vram_cfg(dtype: torch.dtype, offload: str = "cpu") -> dict[str, Any]:
-    """Build DiffSynth VRAM management config for a given compute dtype and offload target."""
-    offload_val: Any = "disk" if offload == "disk" else dtype
-    return {
-        "offload_dtype": offload_val,
-        "offload_device": offload,
-        "onload_dtype": offload_val,
-        "onload_device": offload,
-        "preparing_dtype": dtype,
-        "preparing_device": "cuda",
-        "computation_dtype": dtype,
-        "computation_device": "cuda",
-    }
-
-
 def _strip_cond_pil_images(cond_bundle: dict[str, Any]) -> None:
     """Drop PIL images from ``cond_bundle`` after Phase 1 so Phase 2 holds geometry only."""
     cond_bundle["keyframes"] = None
@@ -769,33 +273,6 @@ def phase3a_tile_decode_batch_size(out_width: int, out_height: int) -> int:
     if int(out_width) * int(out_height) > PHASE3A_LARGE_AREA_PX:
         return PHASE3A_TILE_BATCH_LARGE
     return PHASE3A_TILE_BATCH_DEFAULT
-
-
-def _sample_driver_used_gb() -> float:
-    """Driver-level VRAM in use (GiB) on device 0; 0.0 when unavailable."""
-    if not torch.cuda.is_available():
-        return 0.0
-    try:
-        free_b, total_b = torch.cuda.mem_get_info(0)
-        return (total_b - free_b) / (1024 ** 3)
-    except Exception:
-        return 0.0
-
-
-@contextlib.contextmanager
-def _static_shape_compile_scope(enabled: bool) -> Iterator[None]:
-    """Compile each distinct sequence length statically (no symbolic-shape recompiles) when refining."""
-    if not enabled:
-        yield
-        return
-    try:
-        import torch._dynamo as _dynamo
-
-        ctx: Any = _dynamo.config.patch(automatic_dynamic_shapes=False)
-    except Exception:  # pragma: no cover - defensive
-        ctx = contextlib.nullcontext()
-    with ctx:
-        yield
 
 
 def apply_refine_sigmas(scheduler: Any, sigmas: list[float]) -> None:
@@ -839,11 +316,6 @@ def lock_audio_inputs(
     else:
         inputs_shared["audio_latents"] = base.clone()
     return base
-
-
-# ---------------------------------------------------------------------------
-# Strict 4-phase mutually-exclusive MiniMax H3 worker
-# ---------------------------------------------------------------------------
 
 
 class H3EngineWorker:
@@ -2795,32 +2267,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--compile-mode", default=None)
     parser.add_argument("--auto-trim-freeze-tail", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--skip-gpu-guard", action="store_true")
-    args = parser.parse_args(argv)
-
-    req: dict[str, Any] = {
-        "preset": args.preset,
-        "prompt": args.prompt,
-        "width": args.width,
-        "height": args.height,
-        "seed": args.seed,
-        "segments": args.segments,
-        "first_frame": args.first_frame,
-        "last_frame": args.last_frame,
-        "ref_image": args.ref_image,
-        "enable_dope_ref": args.enable_dope_ref,
+    options = vars(parser.parse_args(argv))
+    skip_gpu_guard = bool(options.pop("skip_gpu_guard"))
+    always_include = ("first_frame", "last_frame", "ref_image", "enable_dope_ref")
+    req = {
+        key: value
+        for key, value in options.items()
+        if value is not None or key in always_include
     }
-    if args.num_frames is not None:
-        req["num_frames"] = args.num_frames
-    if args.vram_limit_gb is not None:
-        req["vram_limit_gb"] = args.vram_limit_gb
-    if args.compile_dit is not None:
-        req["compile_dit"] = args.compile_dit
-    if args.compile_mode is not None:
-        req["compile_mode"] = args.compile_mode
-    if args.auto_trim_freeze_tail is not None:
-        req["auto_trim_freeze_tail"] = args.auto_trim_freeze_tail
-
-    check = validate_request(req, allow_overrides=True, skip_gpu_guard=args.skip_gpu_guard)
+    check = validate_request(req, allow_overrides=True, skip_gpu_guard=skip_gpu_guard)
     if not check["ok"]:
         print(json.dumps(check, indent=2, ensure_ascii=False), file=sys.stderr)
         return 2
