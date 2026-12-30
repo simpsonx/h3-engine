@@ -256,3 +256,141 @@ def test_phase2_applies_scope_for_107f_only_and_never_calls_empty_cache(tmp_path
         env_guard.PYTORCH_ALLOC_CONF_VALUE,
     ]
     assert empty_ov == 0
+
+
+def test_refine_pass_applies_512mb_allocator_scope_and_gc_collects_per_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import contextlib
+
+    assert env_guard.REFINE_ALLOC_MAX_SPLIT_MB == 512
+
+    setter_calls: list[str] = []
+    gc_calls = 0
+    empty_cache_during_steps = 0
+    in_step_loop = False
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 0)
+    monkeypatch.setattr(ew, "_sample_driver_used_gb", lambda: 8.0)
+    monkeypatch.setattr(torch.cuda.memory, "_set_allocator_settings", lambda s: setter_calls.append(s))
+
+    orig_gc = ew.gc.collect
+
+    def _count_gc():
+        nonlocal gc_calls
+        if in_step_loop:
+            gc_calls += 1
+        return orig_gc()
+
+    def _count_empty():
+        nonlocal empty_cache_during_steps
+        if in_step_loop:
+            empty_cache_during_steps += 1
+
+    monkeypatch.setattr(ew.gc, "collect", _count_gc)
+    monkeypatch.setattr(torch.cuda, "empty_cache", _count_empty)
+
+    @contextlib.contextmanager
+    def _fake_upscaler(path, device="cuda", dtype=torch.float16):
+        yield lambda lat, size: torch.zeros((1, 24, size[0], size[1], size[2]), dtype=torch.float32)
+
+    monkeypatch.setattr(ew, "load_latent_upscaler", _fake_upscaler)
+
+    class _FakeSched:
+        def __init__(self):
+            self.timesteps = torch.tensor([500.0, 250.0])
+            self.sigmas = torch.tensor([0.5, 0.25, 0.0])
+
+        def set_timesteps(self, steps, denoising_strength=1.0, shift=1.0):
+            self.timesteps = torch.linspace(500.0, 100.0, steps)
+            self.sigmas = torch.linspace(0.5, 0.1, steps + 1)
+
+        def add_noise(self, orig, noise, ts):
+            return orig
+
+    class _FakePipe:
+        device = torch.device("cpu")
+        in_iteration_models = ["dit"]
+        dit = torch.nn.Identity()
+        model_fn = None
+        imgvid_cond_noise_aug = 0.999
+        audio_cond_noise_aug = 0.999
+
+        def __init__(self):
+            self.scheduler = _FakeSched()
+            self.scheduler_audio = _FakeSched()
+
+        def load_models_to_device(self, names):
+            pass
+
+        def unit_runner(self, unit, pipe, shared, posi, nega):
+            shared["video_latents"] = torch.zeros((1, 24, 5, 44, 78), dtype=torch.float32)
+            shared["audio_latents"] = torch.zeros((16, 1, 8), dtype=torch.float32)
+            return shared, posi, nega
+
+        def cfg_guided_model_fn(self, *args, **kwargs):
+            nonlocal in_step_loop
+            in_step_loop = True
+            return (
+                torch.zeros((1, 24, 5, 44, 78), dtype=torch.float32),
+                torch.zeros((16, 1, 8), dtype=torch.float32),
+            )
+
+        def step(self, scheduler, latents, step_i, **kwargs):
+            nonlocal in_step_loop
+            if step_i == len(scheduler.timesteps) - 1 and scheduler is self.scheduler_audio:
+                in_step_loop = False
+            return latents
+
+    req = {
+        "preset": "refine2x_w4a8_4step",
+        "prompt": "scenery",
+        "width": 832,
+        "height": 480,
+        "out_width": 1664,
+        "out_height": 960,
+        "num_frames": 124,
+        "seed": 42,
+        "cfg_scale": 1.0,
+        "audio_flow_shift": 3.0,
+        "tiled_decode": True,
+        "tile_size": 256,
+        "tile_overlap": 64,
+        "paths": {"latent_upscaler": "dummy.safetensors"},
+        "refine": {
+            "enabled": True,
+            "steps": 2,
+            "shift": 3.0,
+            "strength": 0.3,
+            "mid_width": 1248,
+            "mid_height": 704,
+            "final_width": 1664,
+            "final_height": 960,
+            "audio_mode": "clean",
+        },
+    }
+    worker = ew.H3EngineWorker(outputs_dir=tmp_path)
+    out = worker._run_refine_pass(
+        req=req,
+        job_id="refine_scope_test",
+        pipe=_FakePipe(),
+        offloader=None,
+        phase2_units=[object()],
+        base_v=torch.zeros((1, 24, 5, 15, 26), dtype=torch.float32),
+        base_a=torch.zeros((16, 1, 8), dtype=torch.float32),
+        prompt_embeds=torch.zeros((1, 4, 8), dtype=torch.bfloat16),
+        text_token_tags=torch.zeros((1, 4), dtype=torch.long),
+        neg_prompt_embeds=None,
+        neg_text_token_tags=None,
+    )
+    assert out["video"].shape == (1, 24, 5, 60, 104)
+    assert setter_calls == [
+        "garbage_collection_threshold:0.6,max_split_size_mb:512",
+        env_guard.PYTORCH_ALLOC_CONF_VALUE,
+    ]
+    assert gc_calls >= 1
+    assert empty_cache_during_steps == 0

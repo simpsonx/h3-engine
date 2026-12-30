@@ -1232,6 +1232,7 @@ class H3EngineWorker:
                         if seg_idx == 0 and step_i == 0:
                             layer_states = _count_dit_layer_states(pipe.dit)
                         del pred, pv, pa
+                        gc.collect()
 
                     v_lat = inputs_shared["video_latents"].detach().cpu()
                     a_lat = inputs_shared["audio_latents"].detach().cpu()
@@ -1621,162 +1622,164 @@ class H3EngineWorker:
             return out
 
         base_dtype = base_v.dtype
-        if steps == 0:
-            z_final = _upscale_parked(base_v, (fin_h, fin_w), "final", resume=False)
+        with env_guard.allocator_max_split_scope(env_guard.REFINE_ALLOC_MAX_SPLIT_MB):
+            if steps == 0:
+                z_final = _upscale_parked(base_v, (fin_h, fin_w), "final", resume=False)
+                stats["elapsed_s"] = round(time.perf_counter() - t_refine0, 2)
+                return {"video": z_final.to(base_dtype), "audio": base_a, "stats": stats}
+
+            z_mid = _upscale_parked(base_v, (mid_h, mid_w), "mid", resume=True)
+
+            # ---- 2nd-pass partial denoise at the mid resolution (audio fully locked) ----
+            self._write_running(job_id, req, "phase2_refine_denoise")
+            sched, sched_a = pipe.scheduler, pipe.scheduler_audio
+            sched.set_timesteps(steps, denoising_strength=float(plan["strength"]), shift=float(plan["shift"]))
+            if plan.get("sigmas"):
+                apply_refine_sigmas(sched, list(plan["sigmas"]))
+            sched_a.set_timesteps(
+                steps, denoising_strength=float(plan["strength"]), shift=float(req["audio_flow_shift"])
+            )
+            stats["sigmas"] = [round(float(s), 5) for s in sched.sigmas.tolist()]
+            stats["timesteps"] = [round(float(t), 3) for t in sched.timesteps.tolist()]
+
+            inputs_posi: dict[str, Any] = {
+                "prompt": req["prompt"],
+                "prompt_embeds": prompt_embeds.to(pipe.device, torch.bfloat16),
+                "text_token_tags": text_token_tags.to(pipe.device, torch.long),
+                "codecopsd_text_keep": None,
+            }
+            inputs_nega: dict[str, Any] = {"negative_prompt": " "}
+            if neg_prompt_embeds is not None and neg_text_token_tags is not None:
+                inputs_nega["prompt_embeds"] = neg_prompt_embeds.to(pipe.device, torch.bfloat16)
+                inputs_nega["text_token_tags"] = neg_text_token_tags.to(pipe.device, torch.long)
+                inputs_nega["codecopsd_text_keep"] = None
+            inputs_shared: dict[str, Any] = {
+                "cfg_scale": req["cfg_scale"],
+                "height": int(plan["mid_height"]),
+                "width": int(plan["mid_width"]),
+                "num_frames": req["num_frames"],
+                "seed": int(req["seed"]) + 1,
+                "rand_device": "cpu",
+                "tiled": req["tiled_decode"],
+                "tile_size": req["tile_size"],
+                "tile_overlap": req["tile_overlap"],
+                "tile_decode_batch_size": 32,
+                "tile_encode_batch_size": 4,
+                "use_gradient_checkpointing": False,
+                "use_gradient_checkpointing_offload": False,
+                "keyframes": None,
+                "keyframe_indices": None,
+                "keyframe_cond_anchor": None,
+                "references": None,
+                "ref_blocks": None,
+                "ref_visual_anchor": None,
+                "ref_audio_anchor": None,
+                "ref_image_short_edge": int(req.get("ref_image_short_edge", 768)),
+                "ref_video_short_edge": 768,
+                "ref_video_max_pixels": 768 * 1344,
+                "codecopsd": False,
+                "control_video": None,
+                "control_scale": 1.0,
+                "controlnet_compress": None,
+                "retake_video": None,
+                "frame_regions_to_retake": None,
+                "pin_latents": None,
+                "retake_audio": None,
+                "seconds_regions_to_retake": None,
+                "imgvid_cond_noise_aug": float(req.get("cond_timestep", pipe.imgvid_cond_noise_aug)),
+                "audio_cond_noise_aug": pipe.audio_cond_noise_aug,
+                "text_embedding": None,
+            }
+            for unit in phase2_units:
+                inputs_shared, inputs_posi, inputs_nega = pipe.unit_runner(
+                    unit, pipe, inputs_shared, inputs_posi, inputs_nega
+                )
+
+            noise_v = inputs_shared["video_latents"]
+            if tuple(noise_v.shape[-3:]) != (T, mid_h, mid_w):
+                raise RuntimeError(
+                    f"refine latent grid mismatch: units produced {tuple(noise_v.shape)}, expected (..., {T}, {mid_h}, {mid_w})"
+                )
+            inputs_shared["video_latents"] = sched.add_noise(
+                z_mid.to(noise_v.device, torch.float32), noise_v.float(), sched.timesteps[0]
+            ).to(noise_v.dtype)
+            del noise_v, z_mid
+            base_audio = lock_audio_inputs(
+                inputs_shared,
+                base_a,
+                mode=audio_mode,
+                add_noise=sched_a.add_noise,
+                timestep=sched_a.timesteps[0],
+            )
+            stats["audio_mask_max"] = float(inputs_shared["denoise_mask_audio"].abs().max().item())
+
+            models = {name: getattr(pipe, name) for name in pipe.in_iteration_models}
+            peak = 0.0
+            for step_i, ts_v in enumerate(sched.timesteps):
+                ts0 = time.perf_counter()
+                tv = ts_v.unsqueeze(0).to(dtype=torch.float32, device=pipe.device)
+                if audio_mode == "clean":
+                    ta = torch.zeros(1, dtype=torch.float32, device=pipe.device)
+                else:
+                    ta = sched_a.timesteps[step_i].unsqueeze(0).to(dtype=torch.float32, device=pipe.device)
+                pred = pipe.cfg_guided_model_fn(
+                    pipe.model_fn,
+                    req["cfg_scale"],
+                    inputs_shared,
+                    inputs_posi,
+                    inputs_nega,
+                    **models,
+                    timestep_video=tv,
+                    timestep_audio=ta,
+                    return_video_features=False,
+                )
+                pv, pa = pred[:2]
+                inputs_shared["video_latents"] = pipe.step(
+                    sched,
+                    inputs_shared["video_latents"],
+                    step_i,
+                    noise_pred=pv,
+                    inpaint_mask=inputs_shared.get("denoise_mask_video"),
+                    input_latents=inputs_shared.get("input_latents_video"),
+                )
+                inputs_shared["audio_latents"] = pipe.step(
+                    sched_a,
+                    inputs_shared["audio_latents"],
+                    step_i,
+                    noise_pred=pa,
+                    inpaint_mask=inputs_shared.get("denoise_mask_audio"),
+                    input_latents=inputs_shared.get("input_latents_audio"),
+                )
+                if audio_mode == "clean":
+                    inputs_shared["audio_latents"] = base_audio.clone()
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                peak = max(peak, _sample_driver_used_gb())
+                step_dt = round(time.perf_counter() - ts0, 3)
+                stats["step_times_s"].append(step_dt)
+                logger.info(
+                    "Phase 2 refine step %d/%d: %.3fs (hip_peak=%.3f GiB, sigma=%.4f)",
+                    step_i + 1,
+                    len(sched.timesteps),
+                    step_dt,
+                    peak,
+                    float(sched.sigmas[step_i]),
+                )
+                del pred, pv, pa
+                gc.collect()
+            stats["driver_peak_gb"] = max(stats["driver_peak_gb"], peak)
+            z_ref = inputs_shared["video_latents"].detach().float().cpu()
+            del models, inputs_shared, inputs_posi, inputs_nega, base_audio
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            if (fin_h, fin_w) != (mid_h, mid_w):
+                z_final = _upscale_parked(z_ref, (fin_h, fin_w), "final", resume=False)
+            else:
+                z_final = z_ref
             stats["elapsed_s"] = round(time.perf_counter() - t_refine0, 2)
             return {"video": z_final.to(base_dtype), "audio": base_a, "stats": stats}
-
-        z_mid = _upscale_parked(base_v, (mid_h, mid_w), "mid", resume=True)
-
-        # ---- 2nd-pass partial denoise at the mid resolution (audio fully locked) ----
-        self._write_running(job_id, req, "phase2_refine_denoise")
-        sched, sched_a = pipe.scheduler, pipe.scheduler_audio
-        sched.set_timesteps(steps, denoising_strength=float(plan["strength"]), shift=float(plan["shift"]))
-        if plan.get("sigmas"):
-            apply_refine_sigmas(sched, list(plan["sigmas"]))
-        sched_a.set_timesteps(
-            steps, denoising_strength=float(plan["strength"]), shift=float(req["audio_flow_shift"])
-        )
-        stats["sigmas"] = [round(float(s), 5) for s in sched.sigmas.tolist()]
-        stats["timesteps"] = [round(float(t), 3) for t in sched.timesteps.tolist()]
-
-        inputs_posi: dict[str, Any] = {
-            "prompt": req["prompt"],
-            "prompt_embeds": prompt_embeds.to(pipe.device, torch.bfloat16),
-            "text_token_tags": text_token_tags.to(pipe.device, torch.long),
-            "codecopsd_text_keep": None,
-        }
-        inputs_nega: dict[str, Any] = {"negative_prompt": " "}
-        if neg_prompt_embeds is not None and neg_text_token_tags is not None:
-            inputs_nega["prompt_embeds"] = neg_prompt_embeds.to(pipe.device, torch.bfloat16)
-            inputs_nega["text_token_tags"] = neg_text_token_tags.to(pipe.device, torch.long)
-            inputs_nega["codecopsd_text_keep"] = None
-        inputs_shared: dict[str, Any] = {
-            "cfg_scale": req["cfg_scale"],
-            "height": int(plan["mid_height"]),
-            "width": int(plan["mid_width"]),
-            "num_frames": req["num_frames"],
-            "seed": int(req["seed"]) + 1,
-            "rand_device": "cpu",
-            "tiled": req["tiled_decode"],
-            "tile_size": req["tile_size"],
-            "tile_overlap": req["tile_overlap"],
-            "tile_decode_batch_size": 32,
-            "tile_encode_batch_size": 4,
-            "use_gradient_checkpointing": False,
-            "use_gradient_checkpointing_offload": False,
-            "keyframes": None,
-            "keyframe_indices": None,
-            "keyframe_cond_anchor": None,
-            "references": None,
-            "ref_blocks": None,
-            "ref_visual_anchor": None,
-            "ref_audio_anchor": None,
-            "ref_image_short_edge": int(req.get("ref_image_short_edge", 768)),
-            "ref_video_short_edge": 768,
-            "ref_video_max_pixels": 768 * 1344,
-            "codecopsd": False,
-            "control_video": None,
-            "control_scale": 1.0,
-            "controlnet_compress": None,
-            "retake_video": None,
-            "frame_regions_to_retake": None,
-            "pin_latents": None,
-            "retake_audio": None,
-            "seconds_regions_to_retake": None,
-            "imgvid_cond_noise_aug": float(req.get("cond_timestep", pipe.imgvid_cond_noise_aug)),
-            "audio_cond_noise_aug": pipe.audio_cond_noise_aug,
-            "text_embedding": None,
-        }
-        for unit in phase2_units:
-            inputs_shared, inputs_posi, inputs_nega = pipe.unit_runner(
-                unit, pipe, inputs_shared, inputs_posi, inputs_nega
-            )
-
-        noise_v = inputs_shared["video_latents"]
-        if tuple(noise_v.shape[-3:]) != (T, mid_h, mid_w):
-            raise RuntimeError(
-                f"refine latent grid mismatch: units produced {tuple(noise_v.shape)}, expected (..., {T}, {mid_h}, {mid_w})"
-            )
-        inputs_shared["video_latents"] = sched.add_noise(
-            z_mid.to(noise_v.device, torch.float32), noise_v.float(), sched.timesteps[0]
-        ).to(noise_v.dtype)
-        del noise_v, z_mid
-        base_audio = lock_audio_inputs(
-            inputs_shared,
-            base_a,
-            mode=audio_mode,
-            add_noise=sched_a.add_noise,
-            timestep=sched_a.timesteps[0],
-        )
-        stats["audio_mask_max"] = float(inputs_shared["denoise_mask_audio"].abs().max().item())
-
-        models = {name: getattr(pipe, name) for name in pipe.in_iteration_models}
-        peak = 0.0
-        for step_i, ts_v in enumerate(sched.timesteps):
-            ts0 = time.perf_counter()
-            tv = ts_v.unsqueeze(0).to(dtype=torch.float32, device=pipe.device)
-            if audio_mode == "clean":
-                ta = torch.zeros(1, dtype=torch.float32, device=pipe.device)
-            else:
-                ta = sched_a.timesteps[step_i].unsqueeze(0).to(dtype=torch.float32, device=pipe.device)
-            pred = pipe.cfg_guided_model_fn(
-                pipe.model_fn,
-                req["cfg_scale"],
-                inputs_shared,
-                inputs_posi,
-                inputs_nega,
-                **models,
-                timestep_video=tv,
-                timestep_audio=ta,
-                return_video_features=False,
-            )
-            pv, pa = pred[:2]
-            inputs_shared["video_latents"] = pipe.step(
-                sched,
-                inputs_shared["video_latents"],
-                step_i,
-                noise_pred=pv,
-                inpaint_mask=inputs_shared.get("denoise_mask_video"),
-                input_latents=inputs_shared.get("input_latents_video"),
-            )
-            inputs_shared["audio_latents"] = pipe.step(
-                sched_a,
-                inputs_shared["audio_latents"],
-                step_i,
-                noise_pred=pa,
-                inpaint_mask=inputs_shared.get("denoise_mask_audio"),
-                input_latents=inputs_shared.get("input_latents_audio"),
-            )
-            if audio_mode == "clean":
-                inputs_shared["audio_latents"] = base_audio.clone()
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-            peak = max(peak, _sample_driver_used_gb())
-            step_dt = round(time.perf_counter() - ts0, 3)
-            stats["step_times_s"].append(step_dt)
-            logger.info(
-                "Phase 2 refine step %d/%d: %.3fs (hip_peak=%.3f GiB, sigma=%.4f)",
-                step_i + 1,
-                len(sched.timesteps),
-                step_dt,
-                peak,
-                float(sched.sigmas[step_i]),
-            )
-            del pred, pv, pa
-        stats["driver_peak_gb"] = max(stats["driver_peak_gb"], peak)
-        z_ref = inputs_shared["video_latents"].detach().float().cpu()
-        del models, inputs_shared, inputs_posi, inputs_nega, base_audio
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-        if (fin_h, fin_w) != (mid_h, mid_w):
-            z_final = _upscale_parked(z_ref, (fin_h, fin_w), "final", resume=False)
-        else:
-            z_final = z_ref
-        stats["elapsed_s"] = round(time.perf_counter() - t_refine0, 2)
-        return {"video": z_final.to(base_dtype), "audio": base_a, "stats": stats}
 
     # -----------------------------------------------------------------------
     # Phase 3A: Video VAE Decode ONLY -> temp_video.mp4
