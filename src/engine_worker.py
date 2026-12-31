@@ -30,6 +30,7 @@ from PIL import Image
 
 GUARD_INFO = env_guard.apply_torch_guards()
 
+from src.auto_vram_accel import AutoVramPhase2AccelContext
 from src.async_offload import (  # noqa: E402
     PinnedAsyncBlockOffloader,
     compute_effective_resident_gb,
@@ -1054,8 +1055,18 @@ class H3EngineWorker:
                 env_guard.DEFAULT_ALLOC_MAX_SPLIT_MB,
             )
 
+        req_ring_mode = str(req.get("dit_h2d_ring_mode", "none")) if offloader is None else "none"
+        req_tail_copy = bool(req.get("dit_linear_tail_copy", False)) if offloader is None else False
+        accel_ctx = AutoVramPhase2AccelContext(
+            ring_mode=req_ring_mode,
+            tail_copy=req_tail_copy,
+            tail_min_m=int(req.get("dit_linear_tail_min_m", 1024)),
+            tail_bytes=int(req.get("dit_linear_tail_bytes", 4096)),
+            device=pipe.device,
+        )
+
         try:
-            with env_guard.allocator_max_split_scope(scoped_split_mb):
+            with env_guard.allocator_max_split_scope(scoped_split_mb), accel_ctx as accel:
                 for seg_idx in range(segments):
                     self._write_running(job_id, req, f"phase2_dit_seg_{seg_idx + 1}_of_{segments}")
 
@@ -1184,17 +1195,21 @@ class H3EngineWorker:
                         ta = pipe.scheduler_audio.timesteps[step_i].unsqueeze(0).to(
                             dtype=torch.float32, device=pipe.device
                         )
-                        pred = pipe.cfg_guided_model_fn(
-                            pipe.model_fn,
-                            req["cfg_scale"],
-                            inputs_shared,
-                            inputs_posi,
-                            inputs_nega,
-                            **models,
-                            timestep_video=tv,
-                            timestep_audio=ta,
-                            return_video_features=False,
-                        )
+                        accel.set_cfg_active(True)
+                        try:
+                            pred = pipe.cfg_guided_model_fn(
+                                pipe.model_fn,
+                                req["cfg_scale"],
+                                inputs_shared,
+                                inputs_posi,
+                                inputs_nega,
+                                **models,
+                                timestep_video=tv,
+                                timestep_audio=ta,
+                                return_video_features=False,
+                            )
+                        finally:
+                            accel.set_cfg_active(False)
                         pv, pa = pred[:2]
                         inputs_shared["video_latents"] = pipe.step(
                             pipe.scheduler,
@@ -1323,6 +1338,9 @@ class H3EngineWorker:
             if offloader is not None
             else dict(shared_stats.get("offload_stats", {"mode": "auto_vram"}))
         )
+        if accel_ctx.stats.get("requested"):
+            offload_stats["auto_vram_accel"] = dict(accel_ctx.stats)
+            logger.info("Phase 2 [%s] auto_vram_accel: %s", job_id, accel_ctx.stats)
         segment_files = (
             sorted(
                 p.name
