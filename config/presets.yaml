@@ -191,6 +191,32 @@ presets:
       dope_ref_strength: 1.0
       auto_trim_freeze_tail: true
 
+  long_continue_20g_64g:
+    public:
+      <<: *public_base
+      description: "20G DiT 长镜头续写加速预设（仅限 Windows ROCm gfx1201、64 GiB 级内存、832x480、107 帧、1-2 段、纯文生音视频）。"
+      default_width: 832
+      default_height: 480
+      default_frames: 107
+      max_frames: 107
+      max_segments: 2
+      supports_keyframes: false
+      supports_ref_image: false
+    recipe:
+      <<: *recipe_base
+      context_frames: 39
+      cond_timestep: 0.999
+      audio_tail_carryover: "Full Previous Tail"
+      audio_feather_ticks: 0
+      dope_ref_strength: 1.0
+      auto_trim_freeze_tail: true
+      vram_limit_gb: 9.0
+      pin_memory: true
+      dit_h2d_ring_mode: two_tier_512m
+      dit_linear_tail_copy: true
+      dit_linear_tail_min_m: 1024
+      dit_linear_tail_bytes: 4096
+
   closeup_fullvae_8step:
     public:
       <<: *public_base

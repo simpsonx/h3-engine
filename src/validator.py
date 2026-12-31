@@ -24,6 +24,7 @@ from typing import Any
 
 import yaml
 
+from src.auto_vram_accel import check_auto_vram_accel_preflight
 from src.h3_grid import nearest_valid_frame_count, scaled_resolution
 
 ENGINE_ROOT = Path(__file__).resolve().parents[1]
@@ -63,6 +64,10 @@ RESTRICTED_OVERRIDE_KEYS = frozenset(
         "cfg_scale",
         "offload_mode",
         "compile_dit",
+        "dit_h2d_ring_mode",
+        "dit_linear_tail_copy",
+        "dit_linear_tail_min_m",
+        "dit_linear_tail_bytes",
     }
 )
 
@@ -835,6 +840,22 @@ def validate_request(
             f"Unsupported compile_mode {compile_mode!r}; expected one of {VALID_COMPILE_MODES}."
         )
 
+    # 20G auto_vram bounded ring + trailing tiny D2D copy controls (internal recipe only unless allow_overrides=True)
+    if allow_overrides and request.get("dit_h2d_ring_mode") is not None:
+        dit_h2d_ring_mode = str(request["dit_h2d_ring_mode"]).strip().lower()
+    else:
+        dit_h2d_ring_mode = str(recipe.get("dit_h2d_ring_mode", "none")).strip().lower()
+    if allow_overrides and request.get("dit_linear_tail_copy") is not None:
+        dit_linear_tail_copy = bool(request["dit_linear_tail_copy"])
+    else:
+        dit_linear_tail_copy = bool(recipe.get("dit_linear_tail_copy", False))
+    dit_linear_tail_min_m = int(
+        _parse_num("dit_linear_tail_min_m", int, int(recipe.get("dit_linear_tail_min_m", 1024)))
+    )
+    dit_linear_tail_bytes = int(
+        _parse_num("dit_linear_tail_bytes", int, int(recipe.get("dit_linear_tail_bytes", 4096)))
+    )
+
     # P3 automatic freeze-tail trimming controls
     raw_auto_trim = request.get("auto_trim_freeze_tail")
     auto_trim_freeze_tail = (
@@ -890,6 +911,29 @@ def validate_request(
     out_width = int(refine["final_width"]) if refine["enabled"] else width
     out_height = int(refine["final_height"]) if refine["enabled"] else height
 
+    # Explicit zero-VRAM preflight guard for 20G auto_vram 64 GiB acceleration
+    errors.extend(
+        check_auto_vram_accel_preflight(
+            preset_name=preset_name,
+            ring_mode=dit_h2d_ring_mode,
+            tail_copy=dit_linear_tail_copy,
+            tail_min_m=dit_linear_tail_min_m,
+            tail_bytes=dit_linear_tail_bytes,
+            dit_name=dit_name,
+            offload_mode=offload_mode,
+            compile_dit=compile_dit,
+            enable_dope_ref=enable_dope_ref,
+            refine_enabled=bool(refine["enabled"]),
+            vram_limit_gb=vram_limit_gb,
+            pin_memory=pin_memory,
+            width=width,
+            height=height,
+            num_frames=num_frames,
+            segments=segments,
+            has_conditions=(has_first or has_last or has_ref),
+        )
+    )
+
     passthrough_defaults: dict[str, tuple[type, Any]] = {
         "context_frames": (int, 39),
         "audio_tail_carryover": (str, "Full Previous Tail"),
@@ -918,6 +962,10 @@ def validate_request(
         "offload_resident_gb": offload_resident_gb,
         "compile_dit": compile_dit,
         "compile_mode": compile_mode,
+        "dit_h2d_ring_mode": dit_h2d_ring_mode,
+        "dit_linear_tail_copy": dit_linear_tail_copy,
+        "dit_linear_tail_min_m": dit_linear_tail_min_m,
+        "dit_linear_tail_bytes": dit_linear_tail_bytes,
         "enable_dope_ref": enable_dope_ref,
         "dope_ref_strength": dope_ref_strength if enable_dope_ref else 0.0,
     }
@@ -938,6 +986,10 @@ def validate_request(
         "offload_resident_gb": offload_resident_gb,
         "compile_dit": compile_dit,
         "compile_mode": compile_mode,
+        "dit_h2d_ring_mode": dit_h2d_ring_mode,
+        "dit_linear_tail_copy": dit_linear_tail_copy,
+        "dit_linear_tail_min_m": dit_linear_tail_min_m,
+        "dit_linear_tail_bytes": dit_linear_tail_bytes,
         "auto_trim_freeze_tail": auto_trim_freeze_tail,
         "freeze_tail_hold": freeze_tail_hold,
         "freeze_tail_safety_margin": freeze_tail_safety_margin,

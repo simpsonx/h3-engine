@@ -331,6 +331,11 @@ def phase2_bucket_key(item: BatchJobItem) -> tuple[Any, ...]:
         and (offload_mode == "pinned_async")
     )
     compile_mode = str(req.get("compile_mode", "auto")) if effective_compile else ""
+    auto_pin_lora = (offload_mode == "auto_vram") and bool(req.get("pin_memory", False))
+    ring_mode = str(req.get("dit_h2d_ring_mode", "none")) if offload_mode == "auto_vram" else "none"
+    tail_copy = bool(req.get("dit_linear_tail_copy", False)) if offload_mode == "auto_vram" else False
+    tail_min_m = int(req.get("dit_linear_tail_min_m", 1024)) if tail_copy else 0
+    tail_bytes = int(req.get("dit_linear_tail_bytes", 4096)) if tail_copy else 0
     return (
         str(paths.get("dit") or ""),
         turbo_path,
@@ -341,6 +346,11 @@ def phase2_bucket_key(item: BatchJobItem) -> tuple[Any, ...]:
         offload_mode,
         effective_compile,
         compile_mode,
+        auto_pin_lora,
+        ring_mode,
+        tail_copy,
+        tail_min_m,
+        tail_bytes,
         canonical_accelerator_key(req.get("accelerator")),
         item.frame_tier,
     )
