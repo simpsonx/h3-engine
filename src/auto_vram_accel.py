@@ -214,45 +214,114 @@ def check_auto_vram_accel_runtime(
     return True, None, raw_arch
 
 
-def _parse_to_dest(
-    args: tuple[Any, ...], kwargs: dict[str, Any]
-) -> tuple[Any | None, Any | None]:
+_ALLOWED_TO_KWARGS = frozenset({"device", "dtype", "non_blocking", "copy", "memory_format"})
+
+
+def _canonical_cuda_device(dev: Any) -> Any | None:
     import torch
+
+    if dev is None:
+        return None
+    if isinstance(dev, str):
+        if not dev.startswith("cuda"):
+            return None
+        try:
+            d = torch.device(dev)
+        except Exception:
+            return None
+    elif isinstance(dev, torch.device):
+        d = dev
+    else:
+        return None
+    if d.type != "cuda":
+        return None
+    if d.index is None:
+        idx = torch.cuda.current_device() if torch.cuda.is_available() else 0
+        return torch.device(f"cuda:{idx}")
+    return d
+
+
+def _parse_safe_to_dest(
+    args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[Any | None, Any | None, str | None]:
+    """Parse only documented ``Tensor.to`` signatures targeting a CUDA device.
+
+    Returns ``(canonical_cuda_device, dest_dtype, parse_issue)``.
+    When ``parse_issue`` is non-None, callers MUST forward verbatim to ``orig_to``.
+    """
+    import torch
+
+    if any(k not in _ALLOWED_TO_KWARGS for k in kwargs):
+        return None, None, "unknown_kwargs"
 
     dest_dev: torch.device | None = None
     dest_dtype: torch.dtype | None = kwargs.get("dtype")
-    dev_kw = kwargs.get("device")
-    if dev_kw is not None:
-        if isinstance(dev_kw, torch.device):
-            dest_dev = dev_kw if dev_kw.type == "cuda" else None
-        elif isinstance(dev_kw, str) and dev_kw.startswith("cuda"):
-            dest_dev = torch.device(dev_kw)
-    if args:
+    if "device" in kwargs and kwargs["device"] is not None:
+        if args:
+            return None, None, "ambiguous_device_arg"
+        raw_dev = kwargs["device"]
+        if isinstance(raw_dev, (torch.device, str)):
+            if isinstance(raw_dev, str) and not raw_dev.startswith("cuda"):
+                return None, None, None
+            if isinstance(raw_dev, torch.device) and raw_dev.type != "cuda":
+                return None, None, None
+            dest_dev = _canonical_cuda_device(raw_dev)
+            if dest_dev is None:
+                return None, None, "invalid_device_arg"
+        else:
+            return None, None, "invalid_device_arg"
+    elif args:
         a0 = args[0]
-        if isinstance(a0, torch.device):
-            if a0.type == "cuda":
-                dest_dev = a0
-            if len(args) >= 2 and isinstance(args[1], torch.dtype):
+        if isinstance(a0, (torch.device, str)):
+            if len(args) > 4:
+                return None, None, "unsupported_args"
+            if len(args) >= 2:
+                if args[1] is not None and not isinstance(args[1], torch.dtype):
+                    return None, None, "unsupported_args"
+                if "dtype" in kwargs and args[1] is not None:
+                    return None, None, "ambiguous_dtype_arg"
                 dest_dtype = args[1]
-        elif isinstance(a0, str):
-            if a0.startswith("cuda"):
-                dest_dev = torch.device(a0)
-            if len(args) >= 2 and isinstance(args[1], torch.dtype):
-                dest_dtype = args[1]
+            if len(args) >= 3 and not isinstance(args[2], bool):
+                return None, None, "unsupported_args"
+            if len(args) >= 4 and not isinstance(args[3], bool):
+                return None, None, "unsupported_args"
+            if isinstance(a0, str) and not a0.startswith("cuda"):
+                return None, None, None
+            if isinstance(a0, torch.device) and a0.type != "cuda":
+                return None, None, None
+            dest_dev = _canonical_cuda_device(a0)
+            if dest_dev is None:
+                return None, None, "invalid_device_arg"
         elif isinstance(a0, torch.Tensor):
-            if a0.device.type == "cuda":
-                dest_dev = a0.device
-                dest_dtype = a0.dtype
+            if "dtype" in kwargs or len(args) > 3:
+                return None, None, "unsupported_args"
+            if len(args) >= 2 and not isinstance(args[1], bool):
+                return None, None, "unsupported_args"
+            if len(args) >= 3 and not isinstance(args[2], bool):
+                return None, None, "unsupported_args"
+            if a0.device.type != "cuda":
+                return None, None, None
+            dest_dev = _canonical_cuda_device(a0.device)
+            dest_dtype = a0.dtype
         elif isinstance(a0, torch.dtype):
-            dest_dtype = a0
-    return dest_dev, dest_dtype
+            if "dtype" in kwargs or len(args) > 4:
+                return None, None, "unsupported_args"
+            return None, None, None
+        else:
+            return None, None, "unsupported_args"
+    return dest_dev, dest_dtype, None
 
 
 class TwoTierPinnedRing:
     """Bounded 512 MiB pinned host ring with per-slot non-timing ``torch.cuda.Event``."""
 
-    def __init__(self) -> None:
+    def __init__(self, device: Any = "cuda:0") -> None:
         import torch
+
+        canon = _canonical_cuda_device(device)
+        if canon is None:
+            raise ValueError(f"TwoTierPinnedRing requires a CUDA device, got {device!r}.")
+        self._device = canon
 
         buf = torch.empty((RING_TOTAL_BYTES,), dtype=torch.uint8, pin_memory=True)
         if not buf.is_pinned():
@@ -291,6 +360,12 @@ class TwoTierPinnedRing:
     def transfer(self, cpu_src: Any, device: Any) -> Any:
         import torch
 
+        canon = _canonical_cuda_device(device)
+        if canon is None or canon != self._device:
+            raise ValueError(
+                f"TwoTierPinnedRing bound to {self._device}, refusing cross-device transfer to {device!r}."
+            )
+
         nbytes = int(cpu_src.numel() * cpu_src.element_size())
         if nbytes <= SMALL_SLOT_BYTES:
             slot = self._small_idx % SMALL_NUM_SLOTS
@@ -316,9 +391,9 @@ class TwoTierPinnedRing:
         slot_view = slots[slot][:nbytes].view(src_view.dtype).view(src_view.shape)
         slot_view.copy_(src_view)
 
-        gpu_out = torch.empty(src_view.shape, dtype=src_view.dtype, device=device)
+        gpu_out = torch.empty(src_view.shape, dtype=src_view.dtype, device=self._device)
         gpu_out.copy_(slot_view, non_blocking=True)
-        events[slot].record(torch.cuda.current_stream(device))
+        events[slot].record(torch.cuda.current_stream(self._device))
         self.event_record_calls += 1
         in_use[slot] = True
         self.hit_bytes += nbytes
@@ -330,16 +405,15 @@ class TwoTierPinnedRing:
         self._released = True
         import torch
 
-        if (self.large_hits > 0 or self.small_hits > 0) and torch.cuda.is_available():
-            try:
-                torch.cuda.synchronize()
-            except Exception:
-                pass
-        self._large_slots = []
-        self._large_events = []
-        self._small_slots = []
-        self._small_events = []
-        self._buf = None
+        try:
+            if (self.large_hits > 0 or self.small_hits > 0) and torch.cuda.is_available():
+                torch.cuda.synchronize(self._device)
+        finally:
+            self._large_slots = []
+            self._large_events = []
+            self._small_slots = []
+            self._small_events = []
+            self._buf = None
 
 
 class TailD2DCopyScratch:
@@ -399,6 +473,7 @@ class AutoVramPhase2AccelContext:
 
         self._ring: TwoTierPinnedRing | None = None
         self._scratch: TailD2DCopyScratch | None = None
+        self._target_device: Any = None
         self._orig_to: Any = None
         self._orig_flin: Any = None
         self._to_patched = False
@@ -430,6 +505,7 @@ class AutoVramPhase2AccelContext:
             "tail_copy_hits": 0,
             "tail_copy_misses": 0,
             "tail_copy_errors": 0,
+            "cleanup_errors": [],
         }
         self._fb_reasons: Counter[str] = Counter()
 
@@ -461,10 +537,14 @@ class AutoVramPhase2AccelContext:
             import torch
             import torch.nn.functional as F
 
-            dev = torch.device(self.device)
+            dev = _canonical_cuda_device(self.device)
+            if dev is None:
+                self.stats["fallback_reason"] = f"non_cuda_device:{self.device}"
+                return self
+            self._target_device = dev
             if self.ring_mode == "two_tier_512m":
                 try:
-                    self._ring = TwoTierPinnedRing()
+                    self._ring = TwoTierPinnedRing(device=dev)
                     self.stats["ring_active"] = True
                 except Exception as exc:
                     fb = f"pinned_ring_alloc_failed:{type(exc).__name__}:{exc}"
@@ -496,8 +576,16 @@ class AutoVramPhase2AccelContext:
                         or t_self.device.type != "cpu"
                     ):
                         return orig_to(t_self, *args, **kwargs)
-                    dest_dev, dest_dtype = _parse_to_dest(args, kwargs)
+                    dest_dev, dest_dtype, parse_issue = _parse_safe_to_dest(args, kwargs)
+                    if parse_issue is not None:
+                        ctx.stats["ring_fallbacks"] += 1
+                        ctx._fb_reasons[parse_issue] += 1
+                        return orig_to(t_self, *args, **kwargs)
                     if dest_dev is None:
+                        return orig_to(t_self, *args, **kwargs)
+                    if dest_dev != ctx._target_device:
+                        ctx.stats["ring_fallbacks"] += 1
+                        ctx._fb_reasons["cross_device"] += 1
                         return orig_to(t_self, *args, **kwargs)
 
                     t_type = type(t_self)
@@ -556,8 +644,8 @@ class AutoVramPhase2AccelContext:
                 ctx = self
                 orig_flin = self._orig_flin
 
-                def _scoped_f_linear(input_t: Any, weight_t: Any, bias_t: Any = None) -> Any:
-                    out = orig_flin(input_t, weight_t, bias_t)
+                def _scoped_f_linear(*args: Any, **kwargs: Any) -> Any:
+                    out = orig_flin(*args, **kwargs)
                     if (
                         threading.get_ident() != ctx._owner_tid
                         or not ctx._cfg_active
@@ -565,7 +653,12 @@ class AutoVramPhase2AccelContext:
                         or ctx._scratch is None
                     ):
                         return out
-                    if isinstance(out, torch.Tensor) and out.is_cuda and out.ndim >= 2:
+                    if (
+                        isinstance(out, torch.Tensor)
+                        and out.is_cuda
+                        and out.device == ctx._target_device
+                        and out.ndim >= 2
+                    ):
                         m_val = int(out.numel() // max(1, out.shape[-1]))
                         if m_val >= ctx.tail_min_m:
                             ctx._tls.in_tail = True
@@ -574,6 +667,7 @@ class AutoVramPhase2AccelContext:
                                 ctx.stats["tail_copy_hits"] += 1
                             except Exception:
                                 ctx.stats["tail_copy_errors"] += 1
+                                raise
                             finally:
                                 ctx._tls.in_tail = False
                         else:
@@ -587,12 +681,15 @@ class AutoVramPhase2AccelContext:
 
             self.stats["active"] = bool(self.stats["ring_active"] or self.stats["tail_copy_active"])
             return self
-        except Exception:
-            self.__exit__(None, None, None)
+        except BaseException:
+            exc_t, exc_v, exc_tb = sys.exc_info()
+            self.__exit__(exc_t, exc_v, exc_tb)
             raise
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self._cfg_active = False
+        cleanup_exc: BaseException | None = None
+        cleanup_msgs: list[str] = []
         try:
             if self._to_patched and self._orig_to is not None:
                 import torch
@@ -602,6 +699,10 @@ class AutoVramPhase2AccelContext:
                 import torch.nn.functional as F
 
                 F.linear = self._orig_flin  # type: ignore[assignment]
+        except BaseException as err:
+            cleanup_msgs.append(f"restore:{type(err).__name__}:{err}")
+            if cleanup_exc is None:
+                cleanup_exc = err
         finally:
             self._to_patched = False
             self._flin_patched = False
@@ -621,22 +722,33 @@ class AutoVramPhase2AccelContext:
                 self._ring = None
                 try:
                     r.release()
-                except Exception:
-                    pass
+                except BaseException as err:
+                    cleanup_msgs.append(f"ring_release:{type(err).__name__}:{err}")
+                    logger.warning("20G auto_vram accel ring release error: %s", err)
+                    if cleanup_exc is None:
+                        cleanup_exc = err
 
             if self._scratch is not None:
                 s = self._scratch
                 self._scratch = None
                 try:
                     s.release()
-                except Exception:
-                    pass
+                except BaseException as err:
+                    cleanup_msgs.append(f"scratch_release:{type(err).__name__}:{err}")
+                    logger.warning("20G auto_vram accel scratch release error: %s", err)
+                    if cleanup_exc is None:
+                        cleanup_exc = err
 
             self.stats["ring_fallback_reasons"] = dict(self._fb_reasons)
+            self.stats["cleanup_errors"] = cleanup_msgs
+            self._target_device = None
             self._owner_tid = None
             if self._lock_held:
                 self._lock_held = False
                 _ACTIVE_LOCK.release()
+
+        if cleanup_exc is not None and exc_type is None:
+            raise cleanup_exc
 
 
 __all__ = [

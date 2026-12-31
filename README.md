@@ -59,7 +59,7 @@ xychart-beta
 | **Stage 5** | NHD zero-copy `varlen_sageattn` + `SageAttention-RDNA4 v0.8.0` (`i8pv` + Hadamard `.hsaco`, 400/400 hits) | `124f` `7.245 s/it`; `243f` **`18.245 s/it` (`-5.5%` vs ComfyUI)**, luma jitter `-4.76%` |
 | **Task A/B/C** | Dual-plane `config/presets.yaml` (v2) + `BatchScheduler` (1× TE load, bucketed DiT, `resume=True`) + `tools/sweep_runner.py` | 3-shot heterogeneous batch shares 1× 32B TE; `90/90` tests + hardened Mock audit |
 | **Post-C Fix** | Scoped `allocator_max_split_scope(256)` for `107f` continuation (restores `128` on exit, zero in-step `empty_cache`) | `107f × 2-seg` peak `9.152 → 7.44 GiB` (`-1.712 GiB`), `66.15s`, zero cross-segment climb; `95/95 pytest` |
-| **20G / 64G (`R04–R16`)** | Explicit preset `long_continue_20g_64g` (`512 MiB` bounded two-tier pinned ring + `4 KiB` trailing D2D copy, zero changes to `14.5 GiB` gate or defaults); local archive: `docs/optimization/h3_20g_64g_optimization.md` | 20G `auto_vram 9G` `107f×2`: `50–98 s` stalls eliminated (`0` slow steps, `max=9.518 s`), `seg1` 2–5 med **`8.2475 s`**, 16 steps **`133.634 s`** (`-15.16%` vs R14 no-ring), `175/175` frames bit-exact; **`125/125 pytest`** |
+| **20G / 64G (`R04–R17`)** | Explicit preset `long_continue_20g_64g` (`512 MiB` bounded two-tier pinned ring + `4 KiB` trailing D2D copy, zero changes to `14.5 GiB` gate or defaults); see [`docs/optimization/h3_20g_64g_optimization.md`](docs/optimization/h3_20g_64g_optimization.md) | 20G `auto_vram 9G` `107f×2`: `50–98 s` stalls eliminated (step-level: `0` slow steps, `max=9.514 s`), `seg1` 2–5 med **`8.2425 s`**, 16 steps **`133.195 s`** (`-15.44%` vs R14 no-ring), total `224.45 s`, `175/175` frames bit-exact; **`130/130 pytest`** |
 
 ---
 
@@ -162,7 +162,7 @@ Optional environment variable:
 ## 4. Quick Start Commands
 
 ```powershell
-# 1. Zero-VRAM unit & regression tests (125 tests)
+# 1. Zero-VRAM unit & regression tests (130 tests)
 python -m pytest tests -q
 
 # 2. Single-clip CLI inference
@@ -196,8 +196,8 @@ python tools/sweep_runner.py --promote case_001 --target-preset prod_8step_v12_7
 - `src/`: Core engine (`engine_worker.py`, `batch_scheduler.py`, `validator.py`, `mcp_server.py`, `env_guard.py`, `auto_vram_accel.py`, `async_offload.py`, `w4a8_quant.py`, `turbo_lora.py`, `dope_ref_adapter.py`, `latent_upscaler.py`, `h3_continuation.py`, `h3_grid.py`, `h3_media.py`, `compress_doperef_svd.py`).
 - `config/presets.yaml`: v2 component registry and 8 `public` / `recipe` presets (including explicit `long_continue_20g_64g` for 64 GiB Windows ROCm `gfx1201`).
 - `tools/`: Offline engineering CLIs (`sweep_runner.py`, `compress_doperef_svd.py`).
-- `tests/`: Automated unit, contract, and state-machine regression suite (`125` tests).
-- `docs/optimization/` (git-ignored local archive): Engineering reports including `h3_20g_64g_optimization.md` (R04–R16 evidence, gating & fallback rules for `long_continue_20g_64g`).
+- `tests/`: Automated unit, contract, and state-machine regression suite (`130` tests).
+- `docs/optimization/h3_20g_64g_optimization.md`: Versioned optimization report (R04–R17 evidence, gating, fallback rules, and reproduction guide for `long_continue_20g_64g`).
 
 ---
 

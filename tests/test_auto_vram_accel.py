@@ -221,7 +221,7 @@ def test_context_mutex_thread_isolation_and_exception_restore(monkeypatch):
     fake_ring.transfer.side_effect = lambda t, _dev: t
 
     fake_scratch = MagicMock()
-    monkeypatch.setattr(ava, "TwoTierPinnedRing", lambda: fake_ring)
+    monkeypatch.setattr(ava, "TwoTierPinnedRing", lambda **_kw: fake_ring)
     monkeypatch.setattr(ava, "TailD2DCopyScratch", lambda *_a, **_kw: fake_scratch)
 
     with pytest.raises(RuntimeError, match="forced boom"):
@@ -271,6 +271,9 @@ def test_context_quantized_shell_passthrough_and_inner_leaf_hit(monkeypatch):
         event_record_calls = 0
         event_query_calls = 0
         event_sync_calls = 0
+
+        def __init__(self, **_kw):
+            pass
 
         def transfer(self, t, _dev):
             inner_hits.append(tuple(t.shape))
@@ -383,3 +386,222 @@ def test_ring_slot_wraparound_and_sync_wait(monkeypatch):
     assert len(sync_calls) == 3
     ring.release()
     assert ring._buf is None
+
+
+def test_f_linear_keyword_args_same_and_other_thread(monkeypatch):
+    import torch
+    import torch.nn.functional as F
+
+    orig_flin = F.linear
+    fake_scratch = MagicMock()
+    monkeypatch.setattr(ava, "TailD2DCopyScratch", lambda *_a, **_kw: fake_scratch)
+
+    x = torch.randn((4, 8), dtype=torch.float32)
+    w = torch.randn((6, 8), dtype=torch.float32)
+    b = torch.randn((6,), dtype=torch.float32)
+    ref = F.linear(input=x, weight=w, bias=b)
+
+    with ava.AutoVramPhase2AccelContext(ring_mode="none", tail_copy=True, device="cuda:0", _skip_runtime_check=True) as ctx:
+        ctx.set_cfg_active(True)
+        # Owner thread keyword call while cfg active
+        y_owner_on = F.linear(input=x, weight=w, bias=b)
+        assert torch.equal(y_owner_on, ref)
+        # Owner thread keyword call while cfg inactive
+        ctx.set_cfg_active(False)
+        y_owner_off = F.linear(input=x, weight=w, bias=b)
+        assert torch.equal(y_owner_off, ref)
+        # Other thread keyword call while cfg active
+        ctx.set_cfg_active(True)
+        other_res = []
+        def _worker():
+            other_res.append(F.linear(input=x, weight=w, bias=b))
+        th = threading.Thread(target=_worker)
+        th.start()
+        th.join()
+        assert len(other_res) == 1 and torch.equal(other_res[0], ref)
+        fake_scratch.emit.assert_not_called()
+
+    assert F.linear is orig_flin
+    assert torch.equal(F.linear(input=x, weight=w, bias=b), ref)
+
+
+def test_to_cross_device_and_unknown_kwargs_forwarded(monkeypatch):
+    import torch
+
+    orig_to = torch.Tensor.to
+    seen_calls = []
+
+    class _FakeRing:
+        large_hits = 0
+        small_hits = 0
+        hit_bytes = 0
+        wait_s = 0.0
+        event_record_calls = 0
+        event_query_calls = 0
+        event_sync_calls = 0
+
+        def __init__(self, device="cuda:0"):
+            self._device = ava._canonical_cuda_device(device)
+
+        def transfer(self, t, dev):
+            seen_calls.append(("ring", str(dev)))
+            self.small_hits += 1
+            return t
+
+        def release(self):
+            pass
+
+    def _spy_orig_to(t_self, *args, **kwargs):
+        seen_calls.append(("orig", args, kwargs))
+        if "bogus_kw" in kwargs:
+            raise TypeError("unexpected keyword argument 'bogus_kw'")
+        return t_self
+
+    monkeypatch.setattr(ava, "TwoTierPinnedRing", _FakeRing)
+    monkeypatch.setattr(torch.Tensor, "to", _spy_orig_to)
+
+    t = torch.zeros((4,), dtype=torch.float32)
+    with ava.AutoVramPhase2AccelContext(ring_mode="two_tier_512m", device="cuda:0", _skip_runtime_check=True) as ctx:
+        ctx.set_cfg_active(True)
+        # Same device via implicit "cuda" hits ring
+        _ = t.to(torch.device("cuda"))
+        # Cross device forwarded verbatim, never hits ring
+        _ = t.to(torch.device("cuda:1"))
+        # Unknown kwarg forwarded verbatim and preserves TypeError
+        with pytest.raises(TypeError, match="bogus_kw"):
+            _ = t.to(device=torch.device("cuda:0"), bogus_kw=True)
+        # Unsupported positional arg type forwarded verbatim
+        _ = t.to(torch.device("cuda:0"), True)
+
+    assert ("ring", "cuda:0") in seen_calls
+    assert not any(c[0] == "ring" and "cuda:1" in c[1] for c in seen_calls)
+    assert ctx.stats["ring_small_hits"] == 1
+    assert ctx.stats["ring_fallback_reasons"]["cross_device"] == 1
+    assert ctx.stats["ring_fallback_reasons"]["unknown_kwargs"] == 1
+    assert ctx.stats["ring_fallback_reasons"]["unsupported_args"] == 1
+    assert torch.Tensor.to is _spy_orig_to or orig_to is not None
+
+
+def test_ring_refuses_cross_device_transfer(monkeypatch):
+    import torch
+
+    class _FakeBuf:
+        def __init__(self):
+            self.data = torch.zeros((ava.RING_TOTAL_BYTES,), dtype=torch.uint8)
+
+        def is_pinned(self):
+            return True
+
+        def __getitem__(self, sl):
+            return self.data[sl]
+
+    monkeypatch.setattr(torch, "empty", lambda shape, dtype=None, device=None, pin_memory=False: _FakeBuf() if pin_memory else torch.zeros(shape, dtype=dtype))
+    monkeypatch.setattr(torch.cuda, "Event", lambda: MagicMock())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    ring = ava.TwoTierPinnedRing(device="cuda:0")
+    with pytest.raises(ValueError, match="cross-device"):
+        ring.transfer(torch.ones((4,), dtype=torch.float32), torch.device("cuda:1"))
+    ring.release()
+
+
+def test_tail_emit_cross_device_guarded_and_error_propagates(monkeypatch):
+    import torch
+    import torch.nn.functional as F
+
+    orig_flin = F.linear
+    dummy_in = torch.ones((4, 4), dtype=torch.float32)
+
+    class _FakeCudaOut(torch.Tensor):
+        _fake_dev: str = "cuda:0"
+
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+        @property
+        def device(self):
+            return torch.device(self._fake_dev)
+
+    out_dev1 = torch.ones((1024, 4), dtype=torch.float32).as_subclass(_FakeCudaOut)
+    out_dev1._fake_dev = "cuda:1"
+    out_dev0 = torch.ones((1024, 4), dtype=torch.float32).as_subclass(_FakeCudaOut)
+    out_dev0._fake_dev = "cuda:0"
+
+    mode = {"out": out_dev1}
+
+    def _fake_flin(*_a, **_kw):
+        return mode["out"]
+
+    fake_scratch = MagicMock()
+    fake_scratch.emit.side_effect = RuntimeError("simulated tail copy gpu fault")
+    monkeypatch.setattr(ava, "TailD2DCopyScratch", lambda *_a, **_kw: fake_scratch)
+    monkeypatch.setattr(F, "linear", _fake_flin)
+
+    # Cross-device output on cuda:1 is ignored
+    with ava.AutoVramPhase2AccelContext(ring_mode="none", tail_copy=True, device="cuda:0", _skip_runtime_check=True) as ctx1:
+        ctx1.set_cfg_active(True)
+        _ = F.linear(dummy_in, dummy_in)
+    assert ctx1.stats["tail_copy_hits"] == 0
+    assert ctx1.stats["tail_copy_misses"] == 1
+    fake_scratch.emit.assert_not_called()
+
+    # Same-device output on cuda:0 triggers emit and MUST propagate emit error + restore hooks
+    mode["out"] = out_dev0
+    with pytest.raises(RuntimeError, match="simulated tail copy gpu fault"):
+        with ava.AutoVramPhase2AccelContext(ring_mode="none", tail_copy=True, device="cuda:0", _skip_runtime_check=True) as ctx2:
+            ctx2.set_cfg_active(True)
+            _ = F.linear(dummy_in, dummy_in)
+    assert ctx2.stats["tail_copy_errors"] == 1
+    assert F.linear is _fake_flin
+    fake_scratch.release.assert_called()
+    monkeypatch.setattr(F, "linear", orig_flin)
+
+
+def test_exit_cleanup_error_propagates_without_masking(monkeypatch):
+    import torch
+    import torch.nn.functional as F
+
+    orig_to = torch.Tensor.to
+    orig_flin = F.linear
+
+    class _FaultyRing:
+        large_hits = 1
+        small_hits = 0
+        hit_bytes = 16
+        wait_s = 0.0
+        event_record_calls = 1
+        event_query_calls = 0
+        event_sync_calls = 0
+
+        def __init__(self, **_kw):
+            pass
+
+        def release(self):
+            raise RuntimeError("async hip error on sync")
+
+    fake_scratch = MagicMock()
+    monkeypatch.setattr(ava, "TwoTierPinnedRing", _FaultyRing)
+    monkeypatch.setattr(ava, "TailD2DCopyScratch", lambda *_a, **_kw: fake_scratch)
+
+    # Normal exit: cleanup/sync error MUST propagate (not swallowed)
+    with pytest.raises(RuntimeError, match="async hip error on sync"):
+        with ava.AutoVramPhase2AccelContext(ring_mode="two_tier_512m", tail_copy=True, _skip_runtime_check=True) as ctx_norm:
+            pass
+    assert torch.Tensor.to is orig_to
+    assert F.linear is orig_flin
+    assert len(ctx_norm.stats["cleanup_errors"]) == 1
+    assert "ring_release" in ctx_norm.stats["cleanup_errors"][0]
+    fake_scratch.release.assert_called_once()
+
+    # Body exception active: cleanup error MUST NOT mask the original exception
+    with pytest.raises(ValueError, match="primary failure"):
+        with ava.AutoVramPhase2AccelContext(ring_mode="two_tier_512m", tail_copy=True, _skip_runtime_check=True) as ctx_err:
+            raise ValueError("primary failure")
+    assert torch.Tensor.to is orig_to
+    assert F.linear is orig_flin
+    assert len(ctx_err.stats["cleanup_errors"]) == 1
+
+    # Lock was properly released in both cases
+    monkeypatch.setattr(ava, "TwoTierPinnedRing", lambda **_kw: MagicMock(large_hits=0, small_hits=0, hit_bytes=0, wait_s=0.0, event_record_calls=0, event_query_calls=0, event_sync_calls=0))
+    with ava.AutoVramPhase2AccelContext(ring_mode="two_tier_512m", _skip_runtime_check=True) as ctx_next:
+        assert ctx_next.stats["active"] is True
