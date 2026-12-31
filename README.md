@@ -227,3 +227,12 @@ This project builds on and integrates the following open-source models, kernels,
 | **MiniMax H3 Community LoRAs** | 4-step (`v1.3`) / 8-step (`v1.2`) Turbo distillation LoRAs and `DopeRef` subject-consistency LoRA weights |
 | **PyTorch / AMD ROCm & HIP / TheRock** | Deep learning runtime, `torch.compile` / FX graph infrastructure, and Windows RDNA4 HIP stack |
 | **FastMCP / PyAV / Safetensors / Transformers / PEFT / EntroPack** | MCP server protocol, zero-reencode H.264/AAC MP4 muxing, safe tensor I/O, and tokenizer/model utilities |
+
+---
+
+## 7. License
+
+Original code, configuration, tests, and documentation authored for `h3-engine` are licensed under the source-available **MIT + NO CLAUDE License (`MITNC-1.0`)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`); see [`LICENSE`](LICENSE) for the full text. This is a source-available license, not the standard MIT License.
+
+- **Scope**: Applies solely to `h3-engine`'s own original portions. Third-party code, model weights, upstream assets, and dependencies (see Section 6 above) remain governed by their respective original licenses.
+- **Section 2 summary**: Excludes Anthropic, PBC, its affiliates, personnel acting for them, and Claude systems/services to the extent operating for Anthropic's benefit. Under Section 2(c), independent third-party licensees may still use the Work with their own chosen tools or services for their own non-Anthropic purposes, without granting Anthropic any right to retain, train on, evaluate on, distill from, or otherwise use the Work.
