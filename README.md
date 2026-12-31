@@ -59,7 +59,17 @@ xychart-beta
 | **Stage 5** | NHD zero-copy `varlen_sageattn` + `SageAttention-RDNA4 v0.8.0` (`i8pv` + Hadamard `.hsaco`, 400/400 hits) | `124f` `7.245 s/it`; `243f` **`18.245 s/it` (`-5.5%` vs ComfyUI)**, luma jitter `-4.76%` |
 | **Task A/B/C** | Dual-plane `config/presets.yaml` (v2) + `BatchScheduler` (1× TE load, bucketed DiT, `resume=True`) + `tools/sweep_runner.py` | 3-shot heterogeneous batch shares 1× 32B TE; `90/90` tests + hardened Mock audit |
 | **Post-C Fix** | Scoped `allocator_max_split_scope(256)` for `107f` continuation (restores `128` on exit, zero in-step `empty_cache`) | `107f × 2-seg` peak `9.152 → 7.44 GiB` (`-1.712 GiB`), `66.15s`, zero cross-segment climb; `95/95 pytest` |
-| **20G / 64G (`R04–R17`)** | Explicit preset `long_continue_20g_64g` (`512 MiB` bounded two-tier pinned ring + `4 KiB` trailing D2D copy, zero changes to `14.5 GiB` gate or defaults); see [`docs/optimization/h3_20g_64g_optimization.md`](docs/optimization/h3_20g_64g_optimization.md) | 20G `auto_vram 9G` `107f×2`: `50–98 s` stalls eliminated (step-level: `0` slow steps, `max=9.514 s`), `seg1` 2–5 med **`8.2425 s`**, 16 steps **`133.195 s`** (`-15.44%` vs R14 no-ring), total `224.45 s`, `175/175` frames bit-exact; **`130/130 pytest`** |
+| **20G / 64G (`R04–R17`)** | Explicit preset `long_continue_20g_64g` (`512 MiB` bounded two-tier pinned ring + `4 KiB` trailing D2D copy, zero changes to `14.5 GiB` gate or defaults); see [`docs/optimization/h3_20g_64g_optimization.md`](docs/optimization/h3_20g_64g_optimization.md) and [`CHANGELOG.md`](CHANGELOG.md) | 20G `auto_vram 9G` `107f×2`: `50–98 s` stalls eliminated (step-level: `0` slow steps, `max=9.514 s`), `seg1` 2–5 med **`8.2425 s`**, 16 steps **`133.195 s`** (`-15.44%` vs R14 no-ring, **`3.08×–5.76×` faster** vs R04 baseline), total **`224.45 s`**, `175/175` frames bit-exact; **`130/130 pytest`** |
+
+### 1.4 `20G DiT / 64 GiB` Before-vs-After (`832×480` · `107f×2` · `seed=201`, single scenario)
+
+| Run | Total Wall (s) | 16-Step Sampling (s) | `seg1` 2–5 Med (s/it) | Slowest Step (s) |
+| :--- | :---: | :---: | :---: | :---: |
+| **R04 Run 1** (Initial `auto_vram 9G`) | `859.151` | `767.525` | `10.2485` | `97.881` |
+| **R04 Run 2** (Initial `auto_vram 9G`) | `505.442` | `410.690` | `10.5890` | `54.454` |
+| **R17 `long_continue_20g_64g`** (Final) | **`224.450`** | **`133.195`** | **`8.2425`** | **`9.514`** |
+
+> Same-host 64 GiB comparison (`63.903 GiB` RAM, `ROCm 10.1.0 / HIP 7.16.26385`): **16-step sampling `3.08×–5.76×` faster** (`-67.6%` / `-82.6%`), **total wall `2.25×–3.83×` faster** (`-55.6%` / `-73.9%`), `175/175` frames bit-exact (`PSNR=inf`). Not a strict speedup multiple vs. 32 GB; full details in [`docs/optimization/h3_20g_64g_optimization.md`](docs/optimization/h3_20g_64g_optimization.md).
 
 ---
 
@@ -198,6 +208,7 @@ python tools/sweep_runner.py --promote case_001 --target-preset prod_8step_v12_7
 - `tools/`: Offline engineering CLIs (`sweep_runner.py`, `compress_doperef_svd.py`).
 - `tests/`: Automated unit, contract, and state-machine regression suite (`130` tests).
 - `docs/optimization/h3_20g_64g_optimization.md`: Versioned optimization report (R04–R17 evidence, gating, fallback rules, and reproduction guide for `long_continue_20g_64g`).
+- `CHANGELOG.md`: Release summary covering Stage6 and the 64 GiB 20G DiT optimization, including contributor attribution.
 
 ---
 
