@@ -3,7 +3,7 @@
 > [!CAUTION]
 > **ENVIRONMENT WARNING — AI AGENT DEPLOYMENT ONLY**
 >
-> **本项目完全基于个人本地 PC 硬件与软件栈（Windows 10 + AMD Radeon RX 9070 XT 16 GB `gfx1201` / ROCm 7.16 / PyTorch `2.14.0+rocm10.1.0` / 32 GB RAM）进行极限标定与调优。任何其他显卡、驱动、操作系统或内存规格的部署均会导致显存悬崖、分配器分块与常驻预算等参数漂移，必须重新进行真机测试与调优。强烈不推荐任何非 AI Agent 手动安装、配置或排障。**
+> **本项目完全基于个人本地 PC 硬件与软件栈（Windows 10 + AMD Radeon RX 9070 XT 16 GB `gfx1201` / ROCm `10.1.0` / HIP `7.16.26385` / PyTorch `2.14.0+rocm10.1.0`；既有 Stage 0–5 与默认预设标定于 32 GB RAM，新增显式预设 `long_continue_20g_64g` 仅限 64 GiB 级 RAM、不可在 32 GB 机器直接套用）进行极限标定与调优。任何其他显卡、驱动、操作系统或内存规格的部署均会导致显存悬崖、分配器分块与常驻预算等参数漂移，必须重新进行真机测试与调优。强烈不推荐任何非 AI Agent 手动安装、配置或排障。**
 
 ---
 
@@ -13,7 +13,7 @@ ComfyUI-free local audio-video inference engine for **MiniMax H3**, built around
 
 ## 1. Optimization Results & Benchmarks
 
-> Measured on **AMD Radeon RX 9070 XT (16 GB VRAM, WDDM cliff at `14.669 GiB`) / 32 GB RAM / Windows / ROCm `7.16`**. All runs return VRAM to **`0.078 GiB`** and pass **`95/95 pytest`** zero-VRAM/state-machine regression tests.
+> **Historical Stage 0–5 / Post-C baselines below** were measured on **AMD Radeon RX 9070 XT (16 GB VRAM, WDDM cliff at `14.669 GiB`) / 32 GB RAM / Windows 10 / ROCm `10.1.0` / HIP `7.16.26385`** (all returned VRAM to **`0.078 GiB`** and passed the historical **`95/95 pytest`** suite). The separate **20G DiT / 64 GiB** optimization (`R04–R17`, explicit preset `long_continue_20g_64g`, strictly gated to 64 GiB-class RAM — **not applicable to 32 GB hosts**) is documented in [docs/optimization/h3_20g_64g_optimization.md](docs/optimization/h3_20g_64g_optimization.md). Current full test suite: **`130 passed, 2 warnings`**.
 
 ### 1.1 Three-Way Horizontal Comparison (Before vs. ComfyUI vs. Optimized `h3-engine`)
 

@@ -1,7 +1,7 @@
 # MiniMax H3 20G DiT / 64 GiB 内存专项优化文档（R04–R17）
 
-> **适用基线**：合入分支 `perf/h3-20g-64g` 至 `main`（原基线 `14767aa`）  
-> **实测平台**：Windows 10 + AMD Radeon RX 9070 XT（16 GB VRAM，`gfx1201`，驱动 `32.0.32031.5009`）+ 64 GiB RAM（`63.903 GiB`）+ **`ROCm 10.1.0` / `HIP 7.16.26385` / `PyTorch 2.14.0+rocm10.1.0`** / `comfy_kitchen 0.2.40`  
+> **适用基线**：合入分支 `perf/h3-20g-64g` 至 `main`（原基线 `14767aa`）<br>
+> **实测平台**：Windows 10 + AMD Radeon RX 9070 XT（16 GB VRAM，`gfx1201`，驱动 `32.0.32031.5009`）+ 64 GiB RAM（`63.903 GiB`）+ **`ROCm 10.1.0` / `HIP 7.16.26385` / `PyTorch 2.14.0+rocm10.1.0`** / `comfy_kitchen 0.2.40`<br>
 > **文档性质**：独立自包含工程归档（全部核心数据、验证口径、负结果与局限均已内嵌于本文档，不依赖 `temp/` 中可能被清理的工作区文件）。
 
 ---
